@@ -52,19 +52,34 @@ export default Plugin.define({
     const [state, setState] = createSignal<QuotaState>()
     const [barWidth, setBarWidth] = createSignal(28)
     // RPC 按 Location 注册，必须传当前 location 才能路由到本插件的注册；否则会 rpc.unavailable。
+    const rpc = context.client.rpc(Quota)
+    // 广播的额度可能比某个未完成的 get 回复更新；用单调序号只落盘最新一次结果，
+    // 避免旧回复覆盖刚收到的推送值。
+    let turn = 0
     const load = () => {
+      const current = ++turn
       const location = context.location ?? context.data.location.default()
-      void context.client
-        .rpc(Quota)
-        .get({}, { location })
-        .then((value) => setState(value as QuotaState))
-        .catch((error) => setState(quotaUnavailable(reason(error))))
+      void rpc.get({}, { location }).then(
+        (value) => {
+          if (current === turn) setState(value as QuotaState)
+        },
+        (error) => {
+          // get 失败只是这一次 RPC 不通（如服务端短暂不可达），保留上一次成功的额度，
+          // 避免把已经显示的额度清成「获取失败」；还没有成功数据时才展示失败状态。
+          if (current === turn && state()?.status !== "ok") setState(quotaUnavailable(reason(error)))
+        },
+      )
     }
     load()
     const timer = setInterval(load, REFRESH_MS)
     const stops = [
       context.data.on("session.execution.succeeded", load),
       context.data.on("server.connected", load),
+      // 任一窗口刷新后服务端会广播最新额度，这里收到即更新，无需等各自的下一次轮询。
+      rpc.events.on("updated", (event) => {
+        turn++
+        setState(event.data as QuotaState)
+      }),
     ]
 
     context.ui.slot({

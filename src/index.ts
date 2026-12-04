@@ -75,9 +75,13 @@ export default Plugin.define({
 
     const chatSession = await registerChatSession(ctx)
 
-    // 额度是账户级数据，多个客户端会并发读；缓存 60s 避免每次渲染都打上游。
+    // 额度是账号级数据：多个 TUI 会并发读。用 60s 缓存 + 单飞合并并发请求，
+    // 并在每次真正抓到新额度时通过 RPC 事件广播，其他窗口据此即时同步。
     const QUOTA_TTL_MS = 60_000
     let quotaCache: { state: QuotaState; at: number } | undefined
+    let quotaInFlight: Promise<QuotaState> | undefined
+    // 注册完成后才可广播；抓取成功时若已注册就推送，避开注册完成前的窗口期。
+    let publishQuota: ((state: QuotaState) => Promise<void>) | undefined
     const loadQuota = async (): Promise<QuotaState> => {
       try {
         const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
@@ -90,15 +94,32 @@ export default Plugin.define({
         return quotaUnavailable(error instanceof Error ? error.message : "查询积分失败")
       }
     }
+    // 同一时刻只跑一次上游抓取；成功后刷新缓存并广播给所有 TUI。
+    // 失败不缓存、不广播：避免某个窗口一次网络抖动就把其他窗口已拿到的正常额度改成「获取失败」。
+    const refreshQuota = async (): Promise<QuotaState> => {
+      quotaInFlight ??= (async () => {
+        const state = await loadQuota()
+        if (state.status === "ok") {
+          quotaCache = { state, at: Date.now() }
+          if (publishQuota) {
+            await publishQuota(state).catch((error: unknown) =>
+              console.error("[codearts] quota broadcast failed:", error),
+            )
+          }
+        }
+        return state
+      })().finally(() => {
+        quotaInFlight = undefined
+      })
+      return quotaInFlight
+    }
     const quotaRegistration = await ctx.rpc.register(Quota, {
       get: async () => {
         if (quotaCache && Date.now() - quotaCache.at < QUOTA_TTL_MS) return quotaCache.state
-        const state = await loadQuota()
-        // 失败不缓存，避免一次网络抖动把额度钉在 unavailable 整整一个 TTL。
-        if (state.status === "ok") quotaCache = { state, at: Date.now() }
-        return state
+        return refreshQuota()
       },
     })
+    publishQuota = (state) => quotaRegistration.events.emit("updated", state)
 
     const controller = new AbortController()
     let refreshing = false

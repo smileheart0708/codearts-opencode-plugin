@@ -82,5 +82,9 @@ export const Quota = Rpc.define({
       output: QuotaStateSchema,
     },
   },
-  events: {},
+  // 服务端每次抓到新额度就广播 `updated`；多个 TUI 窗口据此即时同步，
+  // 否则只能各自轮询、彼此不同步。
+  events: {
+    updated: { schema: QuotaStateSchema },
+  },
 })
