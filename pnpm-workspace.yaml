@@ -18,3 +18,5 @@ peerDependencyRules:
   allowedVersions:
     'bun-ffi-structs>typescript': '7'
 
+allowBuilds:
+  esbuild: true

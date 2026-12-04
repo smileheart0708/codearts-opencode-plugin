@@ -1,12 +1,41 @@
 import { Plugin } from "@opencode/plugin"
-import { DISPLAY_NAME, INTEGRATION_ID } from "./constants.js"
+import { fetchCatalog, type CatalogModel } from "./codearts/catalog.js"
+import { DISPLAY_NAME, INTEGRATION_ID, PROVIDER_ID } from "./constants.js"
+import { decodeAccess } from "./credentials.js"
+import { signChatRequest } from "./hooks/chat.js"
+import { toModelInfo } from "./models.js"
 import { closeCallbackServers } from "./oauth/callback-server.js"
 import { createOAuthMethod } from "./oauth/method.js"
-import { providerDefinition } from "./provider.js"
+import { providerInfo } from "./provider.js"
+
+const SNAPSHOT_PREFIX = "codearts/catalog/"
+const REFRESH_EVENTS = ["integration.updated", "credential.updated", "credential.switched"] as const
 
 export default Plugin.define({
   id: "codearts",
   setup: async (ctx) => {
+    type ActiveConnection = Awaited<ReturnType<typeof ctx.integration.connection.active>>
+
+    let catalog: readonly CatalogModel[] = []
+    let sourceConnection: ActiveConnection
+
+    // 快照按连接 id 而不是 userID：id 在 token 刷新后不变，且不需要先 resolve 成功就能定位。
+    const snapshotKey = (connection: NonNullable<ActiveConnection>) =>
+      connection.type === "credential" ? `${SNAPSHOT_PREFIX}${connection.id}` : undefined
+
+    const readSnapshot = async (key: string): Promise<readonly CatalogModel[]> => {
+      const value = await ctx.storage.get(key).catch(() => undefined)
+      return fromSnapshot(value)
+    }
+
+    const restoreSnapshot = async () => {
+      const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
+      sourceConnection = connection
+      const key = connection ? snapshotKey(connection) : undefined
+      return { connection, key, models: key ? await readSnapshot(key) : [] }
+    }
+
+    // 先注册 integration，否则首次 load 时 active() 还看不到已保存的登录。
     const method = createOAuthMethod()
     await ctx.integration.transform((editor) => {
       editor.update(INTEGRATION_ID, (integration) => {
@@ -14,9 +43,156 @@ export default Plugin.define({
       })
       editor.method.update(method)
     })
+
+    const load = async () => {
+      const { connection, key, models } = await restoreSnapshot()
+      catalog = await loadCatalog({
+        snapshot: models,
+        resolveAccess: async () => {
+          if (!connection) return undefined
+          const credential = await ctx.integration.connection.resolve(connection)
+          return credential?.type === "oauth" ? credential.access : undefined
+        },
+        fetch: async (access) => fetchCatalog(decodeAccess(access)),
+        save: async (fetched) => {
+          if (!key) return
+          await ctx.storage.set(key, toSnapshot(fetched))
+        },
+      })
+    }
+
+    // setup 会阻塞 core 的首次模型请求（plugins.awaitActivation），这里只用本地快照注册；
+    // 目录请求交给下面的后台 refresh，避免网络慢时首次提示一直等待。
+    catalog = (await restoreSnapshot()).models
+
     await ctx.provider.transform((editor) => {
-      editor.add(providerDefinition)
+      editor.add({ info: providerInfo, models: toModelInfo(catalog), sourceConnection })
     })
-    return () => closeCallbackServers()
+
+    const chatHook = await ctx.session.hook("http.request", signChatRequest, { providerID: PROVIDER_ID })
+
+    const controller = new AbortController()
+    let refreshing = false
+    let queued = false
+    const refresh = async () => {
+      if (refreshing) {
+        queued = true
+        return
+      }
+      refreshing = true
+      do {
+        queued = false
+        await load().catch(() => undefined)
+        await ctx.provider.reload().catch(() => undefined)
+      } while (queued)
+      refreshing = false
+    }
+    // 启动时先用快照注册，再后台补齐目录并 reload；事件到达时同样走 refresh。
+    void refresh()
+    void (async () => {
+      for await (const _ of ctx.event.subscribe({ types: REFRESH_EVENTS, signal: controller.signal })) {
+        await refresh()
+      }
+    })().catch(() => undefined)
+
+    return async () => {
+      controller.abort()
+      await chatHook.dispose()
+      await closeCallbackServers()
+    }
   },
 })
+
+type CatalogLoader = {
+  readonly snapshot: readonly CatalogModel[]
+  readonly resolveAccess: () => Promise<string | undefined>
+  readonly fetch: (access: string) => Promise<readonly CatalogModel[]>
+  readonly save: (models: readonly CatalogModel[]) => Promise<void>
+}
+
+/**
+ * 快照必须先于 resolve 读出：connection.resolve 在 token 临近过期时会触发刷新，刷新失败会抛错。
+ * 若改成先 resolve 再读快照，刷新失败就会退回空列表，已有模型会从界面上消失。
+ * fetch/save 失败同样退回快照，一次目录请求不应让已登录用户失去可用模型。
+ */
+export async function loadCatalog(input: CatalogLoader): Promise<readonly CatalogModel[]> {
+  const access = await input.resolveAccess().catch(() => undefined)
+  if (access === undefined) return input.snapshot
+  try {
+    const fetched = await input.fetch(access)
+    if (fetched.length === 0) return input.snapshot
+    await input.save(fetched).catch(() => undefined)
+    return fetched
+  } catch {
+    return input.snapshot
+  }
+}
+
+type SnapshotModel = {
+  readonly id: string
+  readonly wireID: string
+  readonly name: string
+  readonly context: number
+  readonly input: number | null
+  readonly output: number
+  readonly images: boolean
+  readonly strengths: readonly string[]
+  readonly enabled: boolean
+}
+
+function toSnapshot(models: readonly CatalogModel[]): readonly SnapshotModel[] {
+  return models.map((model) => ({
+    id: model.id,
+    wireID: model.wireID,
+    name: model.name,
+    context: model.context,
+    input: model.input ?? null,
+    output: model.output,
+    images: model.images,
+    strengths: model.thinkingStrengths,
+    enabled: model.enabled,
+  }))
+}
+
+// 快照来自本地存储，仍按外部输入收窄，避免旧版本写入的形状污染模型声明。
+function fromSnapshot(value: unknown): readonly CatalogModel[] {
+  if (!Array.isArray(value)) return []
+  const models: CatalogModel[] = []
+  for (const item of value) {
+    if (!isRecord(item)) continue
+    const record = item
+    const id = stringValue(record.id)
+    const wireID = stringValue(record.wireID)
+    const name = stringValue(record.name)
+    const context = numberValue(record.context)
+    const output = numberValue(record.output)
+    if (id === "" || wireID === "" || name === "" || context === undefined || output === undefined) continue
+    const input = numberValue(record.input)
+    models.push({
+      id,
+      wireID,
+      name,
+      context,
+      ...(input === undefined ? {} : { input }),
+      output,
+      images: record.images === true,
+      thinkingStrengths: Array.isArray(record.strengths)
+        ? record.strengths.filter((item): item is string => typeof item === "string")
+        : [],
+      enabled: record.enabled !== false,
+    })
+  }
+  return models
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : ""
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
