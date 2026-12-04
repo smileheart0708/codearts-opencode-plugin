@@ -1,8 +1,8 @@
 import { Plugin } from "@opencode/plugin"
 import { fetchCatalog, type CatalogModel } from "./codearts/catalog.js"
-import { DISPLAY_NAME, INTEGRATION_ID, PROVIDER_ID } from "./constants.js"
+import { DISPLAY_NAME, INTEGRATION_ID } from "./constants.js"
 import { decodeAccess } from "./credentials.js"
-import { signChatRequest } from "./hooks/chat.js"
+import { registerChatSession } from "./hooks/chat-session.js"
 import { toModelInfo } from "./models.js"
 import { closeCallbackServers } from "./oauth/callback-server.js"
 import { createOAuthMethod } from "./oauth/method.js"
@@ -69,7 +69,7 @@ export default Plugin.define({
       editor.add({ info: providerInfo, models: toModelInfo(catalog), sourceConnection })
     })
 
-    const chatHook = await ctx.session.hook("http.request", signChatRequest, { providerID: PROVIDER_ID })
+    const chatSession = await registerChatSession(ctx)
 
     const controller = new AbortController()
     let refreshing = false
@@ -97,7 +97,7 @@ export default Plugin.define({
 
     return async () => {
       controller.abort()
-      await chatHook.dispose()
+      await chatSession.dispose()
       await closeCallbackServers()
     }
   },

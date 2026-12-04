@@ -1,0 +1,165 @@
+import { createHash } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
+import type { Context } from "@opencode/plugin/promise/plugin"
+import { sendChatSessionHeartbeat } from "../codearts/chat-session.js"
+import type { SigningCredential } from "../codearts/signer.js"
+import { INTEGRATION_ID, PROVIDER_ID } from "../constants.js"
+import { decodeAccess } from "../credentials.js"
+import { createLeaseManager, parsePersistedLeases, toPersistedLeases, type PersistedLease } from "../session/lease.js"
+import { createRootResolver } from "../session/root.js"
+import { credentialFromRequest, signRequest } from "./chat.js"
+
+const STORAGE_PREFIX = "codearts/heartbeat/"
+const HEARTBEAT_TIMEOUT_MS = 5_000
+const FIRST_BUSY_TIMEOUT_MS = 2_000
+const RECONNECT_DELAY_MS = 1_000
+
+const EVENT_TYPES = [
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.deleted",
+  "credential.updated",
+  "credential.switched",
+  "integration.updated",
+] as const
+
+export type ChatRequestHookEvent<ID extends string> = {
+  readonly sessionID: ID
+  readonly kind: string
+  readonly request: Request
+}
+
+export type ChatRequestHookOptions<ID extends string> = {
+  readonly resolveRoot: (sessionID: ID) => Promise<ID>
+  readonly ensureLease: (root: ID, credential: SigningCredential) => Promise<void>
+  readonly sign: (request: Request) => Promise<void>
+  readonly firstBusyTimeoutMs?: number
+}
+
+/**
+ * 把根会话头写进请求，并在首个 primary 请求前拿到槽位。
+ * 心跳等待有上限：服务端心跳慢时不能把模型请求一起卡死。
+ */
+export function createChatRequestHook<ID extends string>(options: ChatRequestHookOptions<ID>) {
+  return async (event: ChatRequestHookEvent<ID>): Promise<void> => {
+    const credential = credentialFromRequest(event.request)
+    if (!credential) return
+
+    const root = await options.resolveRoot(event.sessionID)
+    event.request.headers.set("user-session-id", root)
+
+    if (event.kind === "primary") {
+      const ensure = options.ensureLease(root, credential).catch(() => undefined)
+      await Promise.race([
+        ensure,
+        sleep(options.firstBusyTimeoutMs ?? FIRST_BUSY_TIMEOUT_MS, undefined, { ref: false }),
+      ])
+    }
+
+    // 业务头必须先于签名写入，否则 SignedHeaders 与实际发送不一致。
+    await options.sign(event.request)
+  }
+}
+
+export async function registerChatSession(ctx: Context) {
+  type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
+
+  const roots = createRootResolver<SessionID>((sessionID) => ctx.session.get({ sessionID }))
+  const locationID =
+    ctx.location.workspaceID === undefined
+      ? ctx.location.directory
+      : `${ctx.location.directory}\0${ctx.location.workspaceID}`
+  const storageKey = STORAGE_PREFIX + createHash("sha256").update(locationID).digest("hex").slice(0, 16)
+
+  const resolveCredential = async (): Promise<SigningCredential | undefined> => {
+    const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
+    if (!connection) return undefined
+    const credential = await ctx.integration.connection.resolve(connection).catch(() => undefined)
+    if (credential?.type !== "oauth") return undefined
+    return decodeAccess(credential.access)
+  }
+
+  const leases = createLeaseManager({
+    send: (input) =>
+      sendChatSessionHeartbeat({
+        rootSessionID: input.root,
+        status: input.status,
+        credential: input.credential,
+        signal: AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS),
+      }),
+    resolveCredential: () => resolveCredential().catch(() => undefined),
+    load: async () => parsePersistedLeases(await ctx.storage.get(storageKey)),
+    save: async (entries: readonly PersistedLease[]) => {
+      await ctx.storage.set(storageKey, toPersistedLeases(entries))
+    },
+  })
+
+  const hook = await ctx.session.hook(
+    "http.request",
+    createChatRequestHook({
+      resolveRoot: roots.resolve,
+      ensureLease: (root, credential) => leases.ensure(root, credential),
+      sign: signRequest,
+    }),
+    { providerID: PROVIDER_ID },
+  )
+
+  const controller = new AbortController()
+  const inLocation = (location: { readonly directory: string } | undefined) =>
+    location === undefined || location.directory === ctx.location.directory
+
+  void (async () => {
+    while (!controller.signal.aborted) {
+      try {
+        for await (const event of ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal })) {
+          switch (event.type) {
+            case "session.execution.started": {
+              if (!inLocation(event.location)) continue
+              const root = await roots.resolve(event.data.sessionID)
+              leases.started(root, event.data.sessionID)
+              continue
+            }
+            case "session.execution.succeeded":
+            case "session.execution.failed":
+            case "session.execution.interrupted": {
+              if (!inLocation(event.location)) continue
+              const root = await roots.resolve(event.data.sessionID)
+              leases.terminal(root, event.data.sessionID, event.created)
+              continue
+            }
+            case "session.deleted": {
+              if (!inLocation(event.location)) continue
+              roots.forget(event.data.sessionID)
+              continue
+            }
+            case "credential.updated":
+            case "credential.switched":
+            case "integration.updated":
+              void leases.reconcile()
+              continue
+          }
+        }
+      } catch {
+        // 事件流断开时内存状态不可信，但不能发 idle：断流期间执行可能仍在跑，
+        // 发 idle 会释放仍在使用的云端槽位。按协议宁可暂时多占一个槽，重连后靠 30s tick 续 busy，
+        // 下一次根执行终态或 24h 上限再释放；进程真正退出由 dispose / 重启 reconcile 补发 idle。
+        // 残余风险：若断流期间错过某次终态且此后再无请求，槽位会一直占用到 24h 上限。
+      }
+      if (controller.signal.aborted) return
+      await sleep(RECONNECT_DELAY_MS, undefined, { ref: false }).catch(() => undefined)
+    }
+  })()
+
+  let disposed = false
+  return {
+    dispose: async () => {
+      if (disposed) return
+      disposed = true
+      await hook.dispose()
+      controller.abort()
+      await leases.releaseAll()
+    },
+  }
+}

@@ -54,3 +54,16 @@ test("signing depends on the request body", async () => {
   await signRequest(second)
   assert.notEqual(first.headers.get("authorization"), second.headers.get("authorization"))
 })
+
+test("includes user-session-id in SignedHeaders", async () => {
+  const request = new Request("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${ACCESS}`, "content-type": "application/json" },
+    body: "{}",
+  })
+  request.headers.set("user-session-id", "ses_root")
+
+  await signRequest(request)
+
+  assert.match(request.headers.get("authorization") ?? "", /SignedHeaders=.*user-session-id/)
+})
