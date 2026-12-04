@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 import { fetchCatalog, type CatalogFetch, type CatalogModel } from "./codearts/catalog.js"
+import { fetchQuota } from "./codearts/quota.js"
 import type { ThinkingStrength } from "./codearts/thinking.js"
 import { DISPLAY_NAME, INTEGRATION_ID } from "./constants.js"
 import { decodeAccess } from "./credentials.js"
@@ -8,6 +9,8 @@ import { toModelInfo } from "./models.js"
 import { closeCallbackServers } from "./oauth/callback-server.js"
 import { createOAuthMethod } from "./oauth/method.js"
 import { providerInfo } from "./provider.js"
+import { Quota, quotaOk, quotaUnavailable } from "./rpc.js"
+import type { QuotaState } from "./rpc.js"
 
 const SNAPSHOT_PREFIX = "codearts/catalog/"
 const REFRESH_EVENTS = ["integration.updated", "credential.updated", "credential.switched"] as const
@@ -72,6 +75,31 @@ export default Plugin.define({
 
     const chatSession = await registerChatSession(ctx)
 
+    // 额度是账户级数据，多个客户端会并发读；缓存 60s 避免每次渲染都打上游。
+    const QUOTA_TTL_MS = 60_000
+    let quotaCache: { state: QuotaState; at: number } | undefined
+    const loadQuota = async (): Promise<QuotaState> => {
+      try {
+        const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
+        if (!connection) return quotaUnavailable("未登录 CodeArts")
+        const credential = await ctx.integration.connection.resolve(connection).catch(() => undefined)
+        if (credential?.type !== "oauth") return quotaUnavailable("CodeArts 凭证不可用")
+        return quotaOk(await fetchQuota(decodeAccess(credential.access)))
+      } catch (error) {
+        console.error("[codearts] quota fetch failed:", error)
+        return quotaUnavailable(error instanceof Error ? error.message : "查询积分失败")
+      }
+    }
+    const quotaRegistration = await ctx.rpc.register(Quota, {
+      get: async () => {
+        if (quotaCache && Date.now() - quotaCache.at < QUOTA_TTL_MS) return quotaCache.state
+        const state = await loadQuota()
+        // 失败不缓存，避免一次网络抖动把额度钉在 unavailable 整整一个 TTL。
+        if (state.status === "ok") quotaCache = { state, at: Date.now() }
+        return state
+      },
+    })
+
     const controller = new AbortController()
     let refreshing = false
     let queued = false
@@ -98,6 +126,7 @@ export default Plugin.define({
 
     return async () => {
       controller.abort()
+      await quotaRegistration.dispose()
       await chatSession.dispose()
       await closeCallbackServers()
     }

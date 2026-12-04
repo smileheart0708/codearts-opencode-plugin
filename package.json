@@ -6,7 +6,9 @@
   "packageManager": "pnpm@12.26.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./rpc": "./src/rpc.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
