@@ -1,0 +1,20 @@
+minimumReleaseAgeExclude:
+  - '@opentui/core-darwin-arm64@0.9.13'
+  - '@opentui/core-darwin-x64@0.9.13'
+  - '@opentui/core-linux-arm64-musl@0.9.13'
+  - '@opentui/core-linux-arm64@0.9.13'
+  - '@opentui/core-linux-x64-musl@0.9.13'
+  - '@opentui/core-linux-x64@0.9.13'
+  - '@opentui/core-win32-arm64@0.9.13'
+  - '@opentui/core-win32-x64@0.9.13'
+  - '@opentui/core@0.9.13'
+  - '@opentui/solid@0.9.13'
+# Why: @opentui/core 的运行期依赖 bun-ffi-structs@0.3.1 声明了 peerDependencies.typescript = "^5"，
+# 但那条 peer 只是它自己打包期的元数据，没有任何对外暴露、需要 TypeScript 编译的类型入口，
+# 我方代码也从不 import 它。实测（tsc + skipLibCheck）bun-ffi-structs 不产生任何错误。
+# 本项目用 typescript 7.x 与 opencode 上游保持一致，所以显式允许该 peer 接受 7.x。
+# 注意：不要为了消除这条警告把 typescript 降级到 5 —— 那反而会破坏对上游 7 时代 .d.ts 的检查。
+peerDependencyRules:
+  allowedVersions:
+    'bun-ffi-structs>typescript': '7'
+
