@@ -17,6 +17,9 @@ export function toModelInfo(models: readonly CatalogModel[]): readonly Model.Inf
       input: model.images ? ["text", "image"] : ["text"],
       output: ["text"],
     },
+    // reasoningEffort 是 opencode 核心识别的键：用户选中该 variant 时，核心把 settings 合并进
+    // providerOptions，openai-compatible 协议再下发为上游 reasoning_effort；键名改错会静默失效。
+    // Model.Info 没有“默认 variant”字段，未选档位时不会下发默认档（官方 default_strength 在此无落点）。
     variants: model.thinkingStrengths.map((strength) => ({
       id: Model.VariantID.make(strength),
       settings: { reasoningEffort: strength },

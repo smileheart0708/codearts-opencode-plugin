@@ -8,7 +8,9 @@ import {
   PLUGIN_VERSION,
   SUPPORTED_CLIENT,
 } from "../constants.js"
-import { signedHeaders, type SigningCredential } from "./signer.js"
+import { requestJSON } from "./http.js"
+import type { SigningCredential } from "./signer.js"
+import { fetchThinkingStrengths, type ThinkingStrength } from "./thinking.js"
 
 /** 插件的领域模型：只保留映射到 opencode 需要的字段，不泄漏服务端字段名。 */
 export type CatalogModel = {
@@ -20,18 +22,21 @@ export type CatalogModel = {
   readonly input?: number
   readonly output: number
   readonly images: boolean
-  readonly thinkingStrengths: readonly string[]
+  readonly thinkingStrengths: readonly ThinkingStrength[]
   readonly enabled: boolean
 }
 
-const REQUEST_TIMEOUT_MS = 15_000
-const EMPTY_BODY = new Uint8Array()
+export type CatalogFetch = {
+  readonly models: readonly CatalogModel[]
+  /** 是否覆盖了所有请求模型；只有完整覆盖才能据响应清空档位，否则由编排层用旧快照回填。 */
+  readonly thinkingComplete: boolean
+}
 
 /**
- * 两次签名 GET：useragents 选 agent，detail 取该 agent 的模型。
- * 失败一律抛错，由调用方决定用快照还是空列表。
+ * 两次签名 GET（useragents 选 agent、detail 取模型），再补一次 thinking-variants POST。
+ * 模型目录失败一律抛错；思考档位是增强，请求失败或未覆盖全部模型只置 thinkingComplete=false，不影响目录。
  */
-export async function fetchCatalog(credential: SigningCredential): Promise<readonly CatalogModel[]> {
+export async function fetchCatalog(credential: SigningCredential): Promise<CatalogFetch> {
   const listURL = new URL(`${API_BASE_URL}/v1/agent-center/agents/useragents`)
   listURL.searchParams.set("offset", "0")
   listURL.searchParams.set("limit", "100")
@@ -39,16 +44,42 @@ export async function fetchCatalog(credential: SigningCredential): Promise<reado
   listURL.searchParams.set("supported_client", SUPPORTED_CLIENT)
   listURL.searchParams.set("min_compatible_plugin_version", PLUGIN_VERSION)
 
-  const agentID = selectAgentID(await requestJSON(listURL, credential, baseHeaders()))
+  const agentID = selectAgentID(
+    await requestJSON({ method: "GET", url: listURL, headers: baseHeaders(), credential }),
+  )
   const detailURL = new URL(`${API_BASE_URL}/v1/agent-center/agents/detail`)
   detailURL.searchParams.set("agent_id", agentID)
 
-  const detail = await requestJSON(detailURL, credential, {
-    ...baseHeaders(),
-    "Content-Type": "application/json",
-    area: "green",
+  const detail = await requestJSON({
+    method: "GET",
+    url: detailURL,
+    headers: { ...baseHeaders(), "Content-Type": "application/json", area: "green" },
+    credential,
   })
-  return parseModels(detail)
+  const models = parseModels(detail)
+
+  let strengthsByID: ReadonlyMap<string, readonly ThinkingStrength[]> = new Map()
+  let thinkingComplete = false
+  try {
+    strengthsByID = await fetchThinkingStrengths(
+      credential,
+      models.map((model) => model.wireID),
+    )
+    // 只有响应覆盖每个模型才可采信为完整，可据此清空服务端明确无档位的模型。
+    // 部分/空响应视为不完整，交给编排层用旧快照回填，避免一次抖动把已声明档位刷空。
+    // （第三方模型官方按 service_name/third_party_model 请求，此处未处理：目录实测仅含 admin 模型。）
+    thinkingComplete = models.length > 0 && models.every((model) => strengthsByID.has(model.wireID.toLowerCase()))
+  } catch {
+    // 思考档位获取失败不应连累模型列表；由编排层用旧快照回填。
+  }
+
+  return {
+    models: models.map((model) => ({
+      ...model,
+      thinkingStrengths: strengthsByID.get(model.wireID.toLowerCase()) ?? [],
+    })),
+    thinkingComplete,
+  }
 }
 
 function baseHeaders(): Record<string, string> {
@@ -60,28 +91,6 @@ function baseHeaders(): Record<string, string> {
     "plugin-name": PLUGIN_NAME,
     "plugin-version": PLUGIN_VERSION,
     "x-snap-traceid": randomUUID().replaceAll("-", ""),
-  }
-}
-
-async function requestJSON(
-  url: URL,
-  credential: SigningCredential,
-  headers: Readonly<Record<string, string>>,
-): Promise<unknown> {
-  const signed = signedHeaders({ method: "GET", url, headers, body: EMPTY_BODY, credential })
-  const response = await fetch(url, {
-    method: "GET",
-    headers: signed,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  })
-  const text = await response.text()
-  if (!response.ok) {
-    throw new Error(`CodeArts ${url.pathname} returned ${response.status}: ${truncate(text)}`)
-  }
-  try {
-    return JSON.parse(text)
-  } catch {
-    throw new Error(`CodeArts ${url.pathname} returned invalid JSON`)
   }
 }
 
@@ -140,7 +149,8 @@ export function parseModels(payload: unknown): readonly CatalogModel[] {
       ...(input === undefined ? {} : { input }),
       output: asNumber(parameters.max_tokens) ?? 0,
       images: parameters.supports_images === true,
-      thinkingStrengths: asStringArray(parameters.supported_thinking_strengths),
+      // 思考档位不在 detail 里（实测恒为空），由 fetchThinkingStrengths 另行补全。
+      thinkingStrengths: [],
       enabled: parameters.available !== false && model.available !== false,
     })
   }
@@ -165,13 +175,4 @@ function asString(value: unknown): string {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined
-}
-
-function asStringArray(value: unknown): string[] {
-  return asArray(value).filter((item): item is string => typeof item === "string" && item.trim() !== "")
-}
-
-function truncate(value: string): string {
-  const trimmed = value.trim()
-  return trimmed.length > 300 ? `${trimmed.slice(0, 300)}…` : trimmed
 }

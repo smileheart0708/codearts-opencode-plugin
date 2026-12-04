@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseModels, selectAgentID } from "./catalog.js"
+import { fetchCatalog, parseModels, selectAgentID } from "./catalog.js"
+import type { SigningCredential } from "./signer.js"
 
 const DETAIL = {
   sub_agents: [],
@@ -25,7 +26,7 @@ const DETAIL = {
         model_name: "GLM-5.2",
         model_mode: null,
         model_parameters: {
-          model_id: "glm-5.2",
+          model_id: "GLM-5.2",
           context_window: 202_752,
           input_length: 196_608,
           max_tokens: 65_536,
@@ -79,7 +80,8 @@ test("parses the real detail shape and drops special or hidden models", () => {
     input: 1_044_480,
     output: 65_536,
     images: true,
-    thinkingStrengths: ["high", "max"],
+    // detail 里的 supported_thinking_strengths 已不再采信（实测恒为空）。
+    thinkingStrengths: [],
     enabled: true,
   })
   assert.equal(models[1]?.images, false)
@@ -112,4 +114,98 @@ test("available=false and display_enabled=false control visibility differently",
   })
   assert.equal(models.length, 1)
   assert.equal(models[0]?.enabled, false)
+})
+
+const CREDENTIAL: SigningCredential = { accessKeyID: "ak", secretAccessKey: "sk", securityToken: "st" }
+const USERAGENTS = {
+  agents: [{ agent_id: "agent-1", agent_name: "CodeAgent", alias: { alias_zh_cn: "智能体" }, show_in_ide: true }],
+}
+
+function jsonResponse(value: unknown): Response {
+  return new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } })
+}
+
+function stubFetch(handler: (url: URL, init?: RequestInit) => Response): () => void {
+  const original = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    handler(new URL(String(input)), init)) as unknown as typeof fetch
+  return () => {
+    globalThis.fetch = original
+  }
+}
+
+test("fetchCatalog attaches thinking strengths by model_id and reports completion", async () => {
+  let thinkingBody: unknown
+  const restore = stubFetch((url, init) => {
+    if (url.pathname.endsWith("/useragents")) return jsonResponse(USERAGENTS)
+    if (url.pathname.endsWith("/detail")) return jsonResponse(DETAIL)
+    if (url.pathname.endsWith("/thinking-variants")) {
+      const raw = init?.body
+      thinkingBody = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw as Uint8Array))
+      return jsonResponse({
+        variants: {
+          "glm-5.3-flash": { strengths: ["low", "high"], default_strength: "high" },
+          // 响应 key 保留原始大小写，仍要映射回 detail 里的小写 model_id。
+          "GLM-5.2": { strengths: ["high", "max"], default_strength: "high" },
+        },
+      })
+    }
+    throw new Error(`unexpected ${url.pathname}`)
+  })
+  try {
+    const result = await fetchCatalog(CREDENTIAL)
+    assert.equal(result.thinkingComplete, true)
+    assert.deepEqual(
+      result.models.map((model) => model.thinkingStrengths),
+      [
+        ["low", "high"],
+        ["high", "max"],
+      ],
+    )
+    assert.deepEqual(thinkingBody, { model_names: ["glm-5.3-flash", "glm-5.2"] })
+  } finally {
+    restore()
+  }
+})
+
+test("fetchCatalog keeps the catalog when thinking variants fail", async () => {
+  const restore = stubFetch((url) => {
+    if (url.pathname.endsWith("/useragents")) return jsonResponse(USERAGENTS)
+    if (url.pathname.endsWith("/detail")) return jsonResponse(DETAIL)
+    if (url.pathname.endsWith("/thinking-variants")) return new Response("boom", { status: 500 })
+    throw new Error(`unexpected ${url.pathname}`)
+  })
+  try {
+    const result = await fetchCatalog(CREDENTIAL)
+    assert.equal(result.thinkingComplete, false)
+    assert.equal(result.models.length, 2)
+    assert.deepEqual(
+      result.models.map((model) => model.thinkingStrengths),
+      [[], []],
+    )
+  } finally {
+    restore()
+  }
+})
+
+test("a partial thinking response is incomplete so omitted models can fall back to the snapshot", async () => {
+  const restore = stubFetch((url) => {
+    if (url.pathname.endsWith("/useragents")) return jsonResponse(USERAGENTS)
+    if (url.pathname.endsWith("/detail")) return jsonResponse(DETAIL)
+    if (url.pathname.endsWith("/thinking-variants")) {
+      // 只返回其中一个模型，模拟服务端部分下发/抖动。
+      return jsonResponse({ variants: { "glm-5.3-flash": { strengths: ["low", "high"] } } })
+    }
+    throw new Error(`unexpected ${url.pathname}`)
+  })
+  try {
+    const result = await fetchCatalog(CREDENTIAL)
+    assert.equal(result.thinkingComplete, false)
+    assert.deepEqual(
+      result.models.map((model) => model.thinkingStrengths),
+      [["low", "high"], []],
+    )
+  } finally {
+    restore()
+  }
 })

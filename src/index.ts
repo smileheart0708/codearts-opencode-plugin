@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
-import { fetchCatalog, type CatalogModel } from "./codearts/catalog.js"
+import { fetchCatalog, type CatalogFetch, type CatalogModel } from "./codearts/catalog.js"
+import type { ThinkingStrength } from "./codearts/thinking.js"
 import { DISPLAY_NAME, INTEGRATION_ID } from "./constants.js"
 import { decodeAccess } from "./credentials.js"
 import { registerChatSession } from "./hooks/chat-session.js"
@@ -106,7 +107,7 @@ export default Plugin.define({
 type CatalogLoader = {
   readonly snapshot: readonly CatalogModel[]
   readonly resolveAccess: () => Promise<string | undefined>
-  readonly fetch: (access: string) => Promise<readonly CatalogModel[]>
+  readonly fetch: (access: string) => Promise<CatalogFetch>
   readonly save: (models: readonly CatalogModel[]) => Promise<void>
 }
 
@@ -120,12 +121,35 @@ export async function loadCatalog(input: CatalogLoader): Promise<readonly Catalo
   if (access === undefined) return input.snapshot
   try {
     const fetched = await input.fetch(access)
-    if (fetched.length === 0) return input.snapshot
-    await input.save(fetched).catch(() => undefined)
-    return fetched
+    if (fetched.models.length === 0) return input.snapshot
+    const models = fetched.thinkingComplete
+      ? fetched.models
+      : mergeThinkingStrengths(fetched.models, input.snapshot)
+    await input.save(models).catch(() => undefined)
+    return models
   } catch {
     return input.snapshot
   }
+}
+
+/**
+ * thinking-variants 失败或未完整覆盖时，用上一份快照同 wireID 的档位回填空档位，
+ * 避免一次接口抖动把已声明的档位刷空；模型其余字段仍以本次目录为准。
+ */
+export function mergeThinkingStrengths(
+  models: readonly CatalogModel[],
+  previous: readonly CatalogModel[],
+): readonly CatalogModel[] {
+  const fallback = new Map<string, readonly ThinkingStrength[]>()
+  for (const model of previous) {
+    if (model.thinkingStrengths.length > 0) fallback.set(model.wireID.toLowerCase(), model.thinkingStrengths)
+  }
+  if (fallback.size === 0) return models
+  return models.map((model) => {
+    if (model.thinkingStrengths.length > 0) return model
+    const strengths = fallback.get(model.wireID.toLowerCase())
+    return strengths ? { ...model, thinkingStrengths: strengths } : model
+  })
 }
 
 type SnapshotModel = {
@@ -136,7 +160,7 @@ type SnapshotModel = {
   readonly input: number | null
   readonly output: number
   readonly images: boolean
-  readonly strengths: readonly string[]
+  readonly strengths: readonly ThinkingStrength[]
   readonly enabled: boolean
 }
 
@@ -177,7 +201,7 @@ function fromSnapshot(value: unknown): readonly CatalogModel[] {
       output,
       images: record.images === true,
       thinkingStrengths: Array.isArray(record.strengths)
-        ? record.strengths.filter((item): item is string => typeof item === "string")
+        ? record.strengths.filter((item): item is ThinkingStrength => typeof item === "string" && item.trim() !== "")
         : [],
       enabled: record.enabled !== false,
     })
