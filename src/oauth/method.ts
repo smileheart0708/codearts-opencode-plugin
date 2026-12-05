@@ -1,7 +1,8 @@
 import type { Credential } from "@opencode/plugin"
 import type { IntegrationMethodRegistration, IntegrationOAuthAuthorization } from "@opencode/plugin/promise/integration"
+import { startSessionRelease } from "../codearts/session.js"
 import { INTEGRATION_ID, OAUTH_METHOD_ID } from "../constants.js"
-import { toCredential } from "../credentials.js"
+import { decodeAccess, toCredential } from "../credentials.js"
 import { createAttempt } from "./attempt.js"
 import { oauth } from "./config.js"
 import { createDPoPKey, restoreDPoPKey } from "./dpop.js"
@@ -59,6 +60,11 @@ export function createOAuthMethod(): IntegrationMethodRegistration {
       if (!codeVerifier || !dpop) throw new Error("缺少刷新所需的授权上下文，请重新登录 CodeArts")
       const tokens = await refreshTokens({ refresh: credential.refresh, codeVerifier, dpop })
       return toCredential({ tokens, dpop, codeVerifier, previous: credential })
+    },
+    revoke: async (credential) => {
+      // 官方登出只释放云端会话槽位，不撤销 STS 凭证；本地凭证由 opencode 删除。
+      // 不能 await：opencode 会等 revoke 结束才删凭证，等待网络会阻塞 TUI。
+      startSessionRelease(decodeAccess(credential.access))
     },
     label: (credential) => metadataString(credential, "account"),
   }
