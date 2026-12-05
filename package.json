@@ -1,8 +1,15 @@
 {
   "name": "codearts-opencode-plugin",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A plugin for CodeArts OpenCode",
   "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smileheart0708/codearts-opencode-plugin.git"
+  },
+  "homepage": "https://github.com/smileheart0708/codearts-opencode-plugin",
+  "bugs": "https://github.com/smileheart0708/codearts-opencode-plugin/issues",
+  "files": ["src", "tsconfig.json"],
   "packageManager": "pnpm@12.26.0",
   "type": "module",
   "exports": {
