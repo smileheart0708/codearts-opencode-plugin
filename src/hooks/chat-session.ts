@@ -7,7 +7,7 @@ import type { SigningCredential } from "../codearts/signer.js"
 import { INTEGRATION_ID, PROVIDER_ID } from "../constants.js"
 import { decodeAccess } from "../credentials.js"
 import { createLeaseManager, parsePersistedLeases, toPersistedLeases, type PersistedLease } from "../session/lease.js"
-import { createPromptContexts, type PromptContext } from "../session/prompt.js"
+import { createPromptContexts, promptLabel, requestLabel, type PromptContext } from "../session/prompt.js"
 import { createRootResolver } from "../session/root.js"
 import { credentialFromRequest, signRequest } from "./chat.js"
 
@@ -15,7 +15,6 @@ const STORAGE_PREFIX = "codearts/heartbeat/"
 const HEARTBEAT_TIMEOUT_MS = 5_000
 const FIRST_BUSY_TIMEOUT_MS = 2_000
 const RECONNECT_DELAY_MS = 1_000
-const MAX_PROMPT_LABEL_LENGTH = 100
 
 const EVENT_TYPES = [
   "session.execution.started",
@@ -31,6 +30,7 @@ const EVENT_TYPES = [
 export type ChatRequestHookEvent<ID extends string> = {
   readonly sessionID: ID
   readonly kind: string
+  readonly agent?: string
   readonly model?: { readonly id: string }
   request: Request
 }
@@ -39,19 +39,12 @@ export type ChatRequestHookOptions<ID extends string> = {
   readonly resolveRoot: (sessionID: ID) => Promise<ID>
   readonly resolveSession?: (sessionID: ID) => Promise<{ readonly parentID: string; readonly title?: string }>
   readonly promptContext?: (sessionID: ID, root: ID) => PromptContext | undefined
+  readonly resolveAgent?: (
+    agentID: string,
+  ) => Promise<{ readonly mode: "primary" | "subagent" | "all"; readonly hidden: boolean } | undefined>
   readonly ensureLease: (root: ID, credential: SigningCredential) => Promise<void>
   readonly sign: (request: Request) => Promise<void>
   readonly firstBusyTimeoutMs?: number
-}
-
-/**
- * 官方客户端把 x-user-prompt-label / user_prompt 截断到 100 字符上限。
- * opencode 自动生成的标题已在 title.ts 里限制到 100（TextBoundary.head(97)+"..."），
- * 但手动重命名不经过该截断，标题仍可能超长，因此这里再兜底。
- * 按码点截断，避免按 UTF-16 码元切断代理对、令 encodeURIComponent 抛 URIError。
- */
-function requestLabel(title: string | undefined): string {
-  return Array.from((title ?? "").trim()).slice(0, MAX_PROMPT_LABEL_LENGTH).join("")
 }
 
 /**
@@ -68,7 +61,19 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
     const parent = sessionInfo?.parentID ?? ""
     event.request.headers.set("user-session-id", parent || event.sessionID)
 
-    if (event.kind === "primary") {
+    const agentLoop = event.kind === "primary"
+    const selectedAgent =
+      agentLoop && options.resolveAgent
+        ? await options.resolveAgent(event.agent ?? "").catch(() => undefined)
+        : undefined
+    // primary 不允许作为子代理；all 还必须用 parentID 排除子会话，避免双向误分类。
+    const userMessage =
+      agentLoop &&
+      (!options.resolveAgent ||
+        (selectedAgent?.hidden === false &&
+          (selectedAgent.mode === "primary" || (selectedAgent.mode === "all" && parent === ""))))
+
+    if (agentLoop) {
       const ensure = options.ensureLease(root, credential).catch(() => undefined)
       await Promise.race([
         ensure,
@@ -82,9 +87,11 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
       sessionID: event.sessionID,
       parentSessionID: parent,
       messageID: prompt?.messageID ?? "",
-      promptLabel: requestLabel(sessionInfo?.title),
+      // 子代理不算用户消息：不带请求标签，后台保持“后台任务”。
+      promptLabel: userMessage ? requestLabel(sessionInfo?.title, prompt?.label ?? "") : "",
       modelID: event.model?.id ?? "",
-      primary: event.kind === "primary",
+      primary: agentLoop,
+      userMessage,
       kind: event.kind,
     })
 
@@ -100,11 +107,11 @@ export async function registerChatSession(ctx: Context) {
   const promptHook = await ctx.session.hook("prompt", async (event) => {
     // prompt hook 无法按 provider 注册；只为 CodeArts 保存上下文，避免记录其他 provider 的提示文本。
     // 只查 active，不 resolve：resolve 可能触发 token 刷新，不能放在每次输入的路径上。
-    // 这里只缓存 messageID；请求标签改用会话标题，避免多消息/子会话交错时取到过期 prompt 文本。
+    // 缓存 messageID 与本次输入；标题不可用时才用输入文本兜底，且只用于主代理用户消息。
     const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
     if (!connection) return
     const root = await roots.resolve(event.sessionID)
-    prompts.remember(event.sessionID, root, event.messageID)
+    prompts.remember(event.sessionID, root, event.messageID, promptLabel(event.prompt))
   })
   const locationID =
     ctx.location.workspaceID === undefined
@@ -145,6 +152,7 @@ export async function registerChatSession(ctx: Context) {
         return { parentID: info?.parentID ?? "", title: info?.title }
       },
       promptContext: (sessionID, root) => prompts.get(sessionID, root),
+      resolveAgent: async (agentID) => (await ctx.agent.get({ agentID })).data,
       ensureLease: (root, credential) => leases.ensure(root, credential),
       sign: signRequest,
     }),

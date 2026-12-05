@@ -56,6 +56,21 @@ test("auxiliary requests do not claim a user message", async () => {
   assert.equal(result.headers.get("user-session-id"), "ses_current")
 })
 
+test("subagent requests keep the agent function but do not claim a user message", async () => {
+  const result = await applyInferhubContext(chatRequest(), {
+    sessionID: "ses_child",
+    parentSessionID: "ses_root",
+    messageID: "msg_123",
+    promptLabel: "",
+    modelID: "deepseek-v4",
+    primary: true,
+    userMessage: false,
+  })
+  assert.equal(result.headers.get("x-ot-function"), "agent")
+  assert.equal(result.headers.get("x-session-user-message"), null)
+  assert.equal(result.headers.get("x-user-prompt-label"), null)
+})
+
 test("leaves non-chat requests untouched", async () => {
   const original = new Request("https://snap-access.cn-north-4.myhuaweicloud.com/snap-manager/v1/statistics/plugin")
   const result = await applyInferhubContext(original, {

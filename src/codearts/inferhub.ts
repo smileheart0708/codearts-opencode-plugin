@@ -17,7 +17,10 @@ export type InferhubContext = {
   /** 用户提示标签，写入 x-user-prompt-label 与 body.user_prompt。 */
   readonly promptLabel: string
   readonly modelID: string
+  /** 是否属于 agent loop，决定 x-ot-function。 */
   readonly primary: boolean
+  /** 是否是用户直接发起的主代理消息；子代理为 false。 */
+  readonly userMessage?: boolean
   readonly kind?: string
   readonly now?: Date
 }
@@ -67,7 +70,7 @@ export async function applyInferhubContext(request: Request, context: InferhubCo
     "ide-version": IDE_VERSION,
     "X-Language": LANGUAGE,
   }
-  if (context.primary) headers["x-session-user-message"] = "true"
+  if (context.userMessage ?? context.primary) headers["x-session-user-message"] = "true"
   if (context.promptLabel) headers["x-user-prompt-label"] = context.promptLabel
 
   for (const [name, value] of Object.entries(headers)) setHeader(request, name, value)

@@ -100,7 +100,7 @@ test("uses the opencode session title as the request label", async () => {
   const hook = createChatRequestHook<string>({
     resolveRoot: async () => "ses_root",
     resolveSession: async () => ({ parentID: "ses_parent", title: " reverse session work " }),
-    promptContext: () => ({ messageID: "msg_123" }),
+    promptContext: () => ({ messageID: "msg_123", label: "prompt fallback" }),
     ensureLease: async () => undefined,
     sign: async (value) => {
       signed = value
@@ -126,12 +126,12 @@ test("uses the opencode session title as the request label", async () => {
   assert.equal(body.user_prompt, "reverse session work")
 })
 
-test("omits the request label when the session has no title", async () => {
+test("falls back to the current user input while the title is unavailable", async () => {
   let signed: Request | undefined
   const hook = createChatRequestHook<string>({
     resolveRoot: async () => "ses_root",
     resolveSession: async () => ({ parentID: "", title: undefined }),
-    promptContext: () => ({ messageID: "msg_123" }),
+    promptContext: () => ({ messageID: "msg_123", label: "first turn input" }),
     ensureLease: async () => undefined,
     sign: async (value) => {
       signed = value
@@ -146,17 +146,78 @@ test("omits the request label when the session has no title", async () => {
   })
 
   assert.ok(signed)
+  assert.equal(signed.headers.get("x-user-prompt-label"), "first turn input")
+  const body = JSON.parse(await signed.text()) as Record<string, unknown>
+  assert.equal(body.user_prompt, "first turn input")
+})
+
+test("keeps subagent requests as background work", async () => {
+  let signed: Request | undefined
+  const hook = createChatRequestHook<string>({
+    resolveRoot: async () => "ses_root",
+    resolveSession: async () => ({ parentID: "ses_parent", title: "reverse session work" }),
+    promptContext: () => ({ messageID: "msg_123", label: "first turn input" }),
+    resolveAgent: async () => ({ mode: "subagent", hidden: false }),
+    ensureLease: async () => undefined,
+    sign: async (value) => {
+      signed = value
+    },
+  })
+
+  await hook({
+    sessionID: "ses_child",
+    agent: "general",
+    kind: "primary",
+    model: { id: "deepseek-v4" },
+    request: request(),
+  })
+
+  assert.ok(signed)
+  assert.equal(signed.headers.get("x-ot-function"), "agent")
+  assert.equal(signed.headers.get("x-session-user-message"), null)
   assert.equal(signed.headers.get("x-user-prompt-label"), null)
   const body = JSON.parse(await signed.text()) as Record<string, unknown>
   assert.equal("user_prompt" in body, false)
 })
 
-test("caps the session title label without splitting a surrogate pair", async () => {
+test("treats all agents as user messages only in root sessions", async () => {
+  const signed: Request[] = []
+  const hook = createChatRequestHook<string>({
+    resolveRoot: async () => "ses_root",
+    resolveSession: async (sessionID) => ({
+      parentID: sessionID === "ses_root" ? "" : "ses_root",
+      title: undefined,
+    }),
+    promptContext: () => ({ messageID: "msg_123", label: "current input" }),
+    resolveAgent: async () => ({ mode: "all", hidden: false }),
+    ensureLease: async () => undefined,
+    sign: async (value) => {
+      signed.push(value)
+    },
+  })
+
+  for (const sessionID of ["ses_root", "ses_child"]) {
+    await hook({
+      sessionID,
+      agent: "custom",
+      kind: "primary",
+      model: { id: "deepseek-v4" },
+      request: request(),
+    })
+  }
+
+  assert.equal(signed[0]?.headers.get("x-session-user-message"), "true")
+  assert.equal(signed[0]?.headers.get("x-user-prompt-label"), "current input")
+  assert.equal(signed[1]?.headers.get("x-session-user-message"), null)
+  assert.equal(signed[1]?.headers.get("x-user-prompt-label"), null)
+})
+
+test("caps the request label without splitting a surrogate pair", async () => {
   let signed: Request | undefined
   const hook = createChatRequestHook<string>({
     resolveRoot: async () => "ses_root",
-    resolveSession: async () => ({ parentID: "", title: "a".repeat(99) + "😀" + "tail" }),
-    promptContext: () => ({ messageID: "msg_123" }),
+    resolveSession: async () => ({ parentID: "", title: undefined }),
+    promptContext: () => ({ messageID: "msg_123", label: "a".repeat(99) + "😀" + "tail" }),
     ensureLease: async () => undefined,
     sign: async (value) => {
       signed = value
