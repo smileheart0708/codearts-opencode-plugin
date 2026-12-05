@@ -2,7 +2,14 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { API_BASE_URL, USER_AGENT } from "../constants.js"
 import type { SigningCredential } from "./signer.js"
-import { formatRequestTime, pickLocalIPv4, releaseSession, startSessionRelease, type ReleaseDeps } from "./session.js"
+import {
+  createLocalIPv4,
+  formatRequestTime,
+  pickLocalIPv4,
+  releaseSession,
+  startSessionRelease,
+  type ReleaseDeps,
+} from "./session.js"
 
 const CREDENTIAL: SigningCredential = {
   accessKeyID: "HSTAK",
@@ -95,4 +102,44 @@ test("pickLocalIPv4 prefers physical adapters and skips virtual or APIPA address
 
 test("pickLocalIPv4 returns an empty string when no usable address exists", () => {
   assert.equal(pickLocalIPv4({docker0: [{ family: 4, internal: false, address: "172.17.0.1" }]}), "")
+})
+
+test("createLocalIPv4 rescans the adapters only after the TTL", () => {
+  let clock = 1_000
+  let scans = 0
+  const address = createLocalIPv4(
+    {
+      interfaces: () => {
+        scans += 1
+        return { Ethernet: [{ family: "IPv4", internal: false, address: "192.168.1.20" }] }
+      },
+      now: () => clock,
+    },
+    1_000,
+  )
+
+  assert.equal(address(), "192.168.1.20")
+  clock += 999
+  assert.equal(address(), "192.168.1.20")
+  assert.equal(scans, 1)
+
+  clock += 1
+  assert.equal(address(), "192.168.1.20")
+  assert.equal(scans, 2)
+})
+
+test("createLocalIPv4 does not cache an empty result", () => {
+  let available = false
+  let scans = 0
+  const address = createLocalIPv4({
+    interfaces: () => {
+      scans += 1
+      return available ? { Ethernet: [{ family: "IPv4", internal: false, address: "192.168.1.20" }] } : {}
+    },
+  })
+
+  assert.equal(address(), "")
+  available = true
+  assert.equal(address(), "192.168.1.20")
+  assert.equal(scans, 2)
 })

@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin"
-import { fetchCatalog, type CatalogFetch, type CatalogModel } from "./codearts/catalog.js"
-import { fetchQuota } from "./codearts/quota.js"
+import { fetchCatalog, sameCatalog, type CatalogFetch, type CatalogModel } from "./codearts/catalog.js"
+import { createQuotaCache, fetchQuota } from "./codearts/quota.js"
 import type { SigningCredential } from "./codearts/signer.js"
 import type { ThinkingStrength } from "./codearts/thinking.js"
 import { claimWelfare, fetchWelfare } from "./codearts/welfare.js"
@@ -21,13 +21,12 @@ const REFRESH_EVENTS = ["integration.updated", "credential.updated", "credential
 export default Plugin.define({
   id: "codearts",
   setup: async (ctx) => {
-    type ActiveConnection = Awaited<ReturnType<typeof ctx.integration.connection.active>>
+    type ActiveConnection = NonNullable<Awaited<ReturnType<typeof ctx.integration.connection.active>>>
 
-    let catalog: readonly CatalogModel[] = []
-    let sourceConnection: ActiveConnection
+    let state: CatalogState<ActiveConnection> = { models: [], connection: undefined }
 
     // 快照按连接 id 而不是 userID：id 在 token 刷新后不变，且不需要先 resolve 成功就能定位。
-    const snapshotKey = (connection: NonNullable<ActiveConnection>) =>
+    const snapshotKey = (connection: ActiveConnection) =>
       connection.type === "credential" ? `${SNAPSHOT_PREFIX}${connection.id}` : undefined
 
     const readSnapshot = async (key: string): Promise<readonly CatalogModel[]> => {
@@ -37,7 +36,6 @@ export default Plugin.define({
 
     const restoreSnapshot = async () => {
       const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
-      sourceConnection = connection
       const key = connection ? snapshotKey(connection) : undefined
       return { connection, key, models: key ? await readSnapshot(key) : [] }
     }
@@ -51,9 +49,10 @@ export default Plugin.define({
       editor.method.update(method)
     })
 
-    const load = async () => {
+    /** 刷新目录；返回目录或来源连接是否有变化，调用方据此决定要不要 reload。 */
+    const load = async (): Promise<boolean> => {
       const { connection, key, models } = await restoreSnapshot()
-      catalog = await loadCatalog({
+      const next = await loadCatalog({
         snapshot: models,
         resolveAccess: async () => {
           if (!connection) return undefined
@@ -66,25 +65,24 @@ export default Plugin.define({
           await ctx.storage.set(key, toSnapshot(fetched))
         },
       })
+      const committed = commitCatalog(state, { models: next, connection })
+      state = committed.state
+      return committed.changed
     }
 
     // setup 会阻塞 core 的首次模型请求（plugins.awaitActivation），这里只用本地快照注册；
     // 目录请求交给下面的后台 refresh，避免网络慢时首次提示一直等待。
-    catalog = (await restoreSnapshot()).models
+    const restored = await restoreSnapshot()
+    state = { models: restored.models, connection: restored.connection }
 
     await ctx.provider.transform((editor) => {
-      editor.add({ info: providerInfo, models: toModelInfo(catalog), sourceConnection })
+      editor.add({ info: providerInfo, models: toModelInfo(state.models), sourceConnection: state.connection })
     })
 
     const chatSession = await registerChatSession(ctx)
 
-    // 额度是账号级数据：多个 TUI 会并发读。用 60s 缓存 + 单飞合并并发请求，
+    // 额度是账号级数据：多个 TUI 会并发读，用 60s 缓存 + 单飞合并请求（见 createQuotaCache），
     // 并在每次真正抓到新额度时通过 RPC 事件广播，其他窗口据此即时同步。
-    const QUOTA_TTL_MS = 60_000
-    let quotaCache: { state: QuotaResult; at: number } | undefined
-    let quotaInFlight: Promise<QuotaResult> | undefined
-    // 注册完成后才可广播；抓取成功时若已注册就推送，避开注册完成前的窗口期。
-    let publishQuota: ((state: QuotaResult) => Promise<void>) | undefined
     const loadQuota = async (): Promise<QuotaResult> => {
       try {
         const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
@@ -98,31 +96,18 @@ export default Plugin.define({
         return fail(err.code, err.message)
       }
     }
-    // 同一时刻只跑一次上游抓取；成功后刷新缓存并广播给所有 TUI。
-    // 失败不缓存、不广播：避免某个窗口一次网络抖动就把其他窗口已拿到的正常额度改成「获取失败」。
-    const refreshQuota = async (): Promise<QuotaResult> => {
-      quotaInFlight ??= (async () => {
-        const state = await loadQuota()
-        if (state.success) {
-          quotaCache = { state, at: Date.now() }
-          if (publishQuota) {
-            await publishQuota(state).catch((error: unknown) =>
-              console.error("[codearts] quota broadcast failed:", error),
-            )
-          }
-        }
-        return state
-      })().finally(() => {
-        quotaInFlight = undefined
-      })
-      return quotaInFlight
-    }
-    const quotaRegistration = await ctx.rpc.register(Quota, {
-      get: async () => {
-        if (quotaCache && Date.now() - quotaCache.at < QUOTA_TTL_MS) return quotaCache.state
-        return refreshQuota()
+    // 注册完成后才可广播；抓取成功时若已注册就推送，避开注册完成前的窗口期。
+    let publishQuota: ((state: QuotaResult) => Promise<void>) | undefined
+    const quotaCache = createQuotaCache({
+      load: loadQuota,
+      onRefreshed: async (quota) => {
+        // 广播失败只记录，不能连累额度读取。
+        await publishQuota?.(quota).catch((error: unknown) =>
+          console.error("[codearts] quota broadcast failed:", error),
+        )
       },
     })
+    const quotaRegistration = await ctx.rpc.register(Quota, { get: () => quotaCache.get() })
     publishQuota = (state) => quotaRegistration.events.emit("updated", state)
 
     // 福利是账号级、低频的数据：官方也只在打开活动面板时拉一次，因此不做轮询与缓存，
@@ -187,15 +172,24 @@ export default Plugin.define({
       refreshing = true
       do {
         queued = false
-        await load().catch(() => undefined)
-        await ctx.provider.reload().catch(() => undefined)
+        // 目录与连接都没变时不 reload：reload 会重跑本 location 上所有 provider 的 transform，
+        // 并向全部客户端推送一次模型更新；注册 transform 时核心已经应用过一遍当前目录。
+        if (await load().catch(() => false)) await ctx.provider.reload().catch(() => undefined)
       } while (queued)
       refreshing = false
     }
-    // 启动时先用快照注册，再后台补齐目录并 reload；事件到达时同样走 refresh。
+    // 启动时先用快照注册，再后台补齐目录；事件到达时同样走 refresh。
+    // 两者都会重新读取连接与快照：setup 执行期间登录状态可能已经变化。
     void refresh()
     void (async () => {
-      for await (const _ of ctx.event.subscribe({ types: REFRESH_EVENTS, signal: controller.signal })) {
+      for await (const event of ctx.event.subscribe({ types: REFRESH_EVENTS, signal: controller.signal })) {
+        // 凭据事件是进程全局的，其它 integration 登录/登出也会发；本插件只响应自己的。
+        if (event.type !== "integration.updated" && event.data.integrationID !== INTEGRATION_ID) continue
+        // 换号后旧账号的额度不能留在缓存里。主动刷新一次，成功即广播，侧栏不必等下一个轮询点。
+        if (event.type === "credential.switched") {
+          quotaCache.invalidate()
+          void quotaCache.refresh().catch(() => undefined)
+        }
         await refresh()
       }
     })().catch(() => undefined)
@@ -215,6 +209,31 @@ type CatalogLoader = {
   readonly resolveAccess: () => Promise<string | undefined>
   readonly fetch: (access: string) => Promise<CatalogFetch>
   readonly save: (models: readonly CatalogModel[]) => Promise<void>
+}
+
+/** 目录与它所属的来源连接；两者必须作为整体切换，见 commitCatalog。 */
+export type CatalogState<Connection> = {
+  readonly models: readonly CatalogModel[]
+  readonly connection: Connection | undefined
+}
+
+/**
+ * 把一次刷新结果并入目录状态，返回新状态以及目录或来源连接是否真的变了。
+ *
+ * transform 回调会在任意一次 provider.reload 时整体读取目录与来源连接。若先换连接、后换目录，
+ * 换号窗口内就会把旧账号的目录挂到新账号的连接上，所以这里一次性替换。
+ * 没变化时调用方不应 reload：reload 会重跑本 location 上所有 provider 的 transform，
+ * 并向全部客户端推送一次模型更新。连接身份只看类型与 id，核心判定「模型是否仍属于当前账号」时同样如此。
+ */
+export function commitCatalog<Connection extends { readonly type: string; readonly id?: string }>(
+  previous: CatalogState<Connection>,
+  next: CatalogState<Connection>,
+) {
+  const changed =
+    !sameCatalog(previous.models, next.models) ||
+    previous.connection?.type !== next.connection?.type ||
+    previous.connection?.id !== next.connection?.id
+  return { state: next, changed }
 }
 
 /**

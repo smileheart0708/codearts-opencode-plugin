@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { fetchCatalog, parseModels, selectAgentID } from "./catalog.js"
+import { fetchCatalog, parseModels, sameCatalog, selectAgentID, type CatalogModel } from "./catalog.js"
 import type { SigningCredential } from "./signer.js"
 
 const DETAIL = {
@@ -114,6 +114,58 @@ test("available=false and display_enabled=false control visibility differently",
   })
   assert.equal(models.length, 1)
   assert.equal(models[0]?.enabled, false)
+})
+
+const MODEL: CatalogModel = {
+  id: "glm-5.3-flash",
+  wireID: "glm-5.3-flash",
+  name: "GLM-5.3-Flash",
+  context: 128_000,
+  input: 120_000,
+  output: 4_096,
+  images: true,
+  thinkingStrengths: ["low", "high"],
+  enabled: true,
+}
+
+test("sameCatalog compares by value, not by object identity or field order", () => {
+  // 快照解码与目录解析构造对象的字段顺序不同，不能靠序列化文本比较。
+  const reordered = [
+    {
+      thinkingStrengths: ["low", "high"],
+      enabled: true,
+      images: true,
+      output: 4_096,
+      input: 120_000,
+      context: 128_000,
+      name: "GLM-5.3-Flash",
+      wireID: "glm-5.3-flash",
+      id: "glm-5.3-flash",
+    },
+  ]
+  assert.equal(sameCatalog([MODEL], [MODEL]), true)
+  assert.equal(sameCatalog([MODEL], reordered), true)
+  assert.equal(sameCatalog([], []), true)
+})
+
+test("sameCatalog detects every field the model declaration depends on", () => {
+  assert.equal(sameCatalog([MODEL], []), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, id: "other" }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, wireID: "other" }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, name: "Other" }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, context: 0 }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, input: 64_000 }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, input: undefined }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, output: 8_192 }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, images: false }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, enabled: false }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, thinkingStrengths: ["low"] }]), false)
+  assert.equal(sameCatalog([MODEL], [{ ...MODEL, thinkingStrengths: ["high", "low"] }]), false)
+})
+
+test("sameCatalog treats a reordered catalog as changed because display order follows it", () => {
+  const other = { ...MODEL, id: "glm-5.3", wireID: "glm-5.3" }
+  assert.equal(sameCatalog([MODEL, other], [other, MODEL]), false)
 })
 
 const CREDENTIAL: SigningCredential = { accessKeyID: "ak", secretAccessKey: "sk", securityToken: "st" }

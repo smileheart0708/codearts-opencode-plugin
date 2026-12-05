@@ -16,11 +16,18 @@ export type TokenSet = {
   expires: number
 }
 
+// 不短于核心给 refresh 包的 30 秒截止。STS 的 refresh token 是一次性的：若这里先于核心 abort，
+// 「服务端已处理、响应迟到」的慢成功会从拿到新 token 变成 token 丢失、被迫重新登录。
+// 登录回调（exchangeCode）在核心侧只按整个授权尝试的寿命兜底，这里的上限是它唯一的超时。
+const REQUEST_TIMEOUT_MS = 30_000
+
 export function exchangeCode(input: {
   code: string
   codeVerifier: string
   redirectUri: string
   dpop: DPoPKey
+  /** 测试用；生产固定走 30 秒。 */
+  timeoutMs?: number
 }): Promise<TokenSet> {
   return requestTokens(
     {
@@ -31,10 +38,17 @@ export function exchangeCode(input: {
       redirect_uri: input.redirectUri,
     },
     input.dpop,
+    input.timeoutMs,
   )
 }
 
-export function refreshTokens(input: { refresh: string; codeVerifier: string; dpop: DPoPKey }): Promise<TokenSet> {
+export function refreshTokens(input: {
+  refresh: string
+  codeVerifier: string
+  dpop: DPoPKey
+  /** 测试用；生产固定走 30 秒。 */
+  timeoutMs?: number
+}): Promise<TokenSet> {
   return requestTokens(
     {
       client_id: oauth.clientID,
@@ -43,10 +57,15 @@ export function refreshTokens(input: { refresh: string; codeVerifier: string; dp
       refresh_token: input.refresh,
     },
     input.dpop,
+    input.timeoutMs,
   )
 }
 
-async function requestTokens(form: Record<string, string>, dpop: DPoPKey): Promise<TokenSet> {
+async function requestTokens(
+  form: Record<string, string>,
+  dpop: DPoPKey,
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+): Promise<TokenSet> {
   const endpoint = `${oauth.sts}${oauth.tokenPath}`
   const response = await fetch(endpoint, {
     method: "POST",
@@ -56,6 +75,11 @@ async function requestTokens(form: Record<string, string>, dpop: DPoPKey): Promi
       DPoP: signDPoPProof(dpop, "POST", endpoint),
     },
     body: new URLSearchParams(form).toString(),
+    signal: AbortSignal.timeout(timeoutMs),
+  }).catch((error: unknown) => {
+    // 这里只可能因为超时而 abort；原始错误只有「aborted」字样，换成能直接说明原因的文案。
+    if (isAbort(error)) throw new Error("CodeArts 令牌接口响应超时")
+    throw error
   })
   const body = await response.text()
   if (!response.ok) throw new Error(describeFailure(response.status, body))
@@ -122,4 +146,11 @@ function describeFailure(status: number, body: string) {
     detail = ""
   }
   return `CodeArts 令牌接口返回 ${status}${detail === "" ? "" : `：${detail}`}`
+}
+
+/** 超时的 abort 原因是 TimeoutError；个别运行时给 AbortError，两种都按超时处理。 */
+function isAbort(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("name" in error)) return false
+  const name = error.name
+  return name === "TimeoutError" || name === "AbortError"
 }

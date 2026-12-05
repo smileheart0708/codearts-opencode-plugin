@@ -1,5 +1,5 @@
 import { API_BASE_URL } from "../constants.js"
-import { CodedError } from "../result.js"
+import { CodedError, type Result } from "../result.js"
 import { requestJSON } from "./http.js"
 import type { SigningCredential } from "./signer.js"
 
@@ -92,6 +92,66 @@ export function parseQuota(payload: unknown): QuotaSummary {
   }
 
   return { ...fields, isCreditPackage }
+}
+
+type QuotaState = Result<QuotaSummary>
+type QuotaSuccess = Extract<QuotaState, { readonly success: true }>
+
+// 服务端缓存只用来合并多个窗口的读取，比官方客户端的 10 分钟轮询短得多。
+const CACHE_TTL_MS = 60_000
+
+export type QuotaCacheOptions = {
+  /** 抓一次额度；异常应在这一层收敛成失败的 Result。 */
+  readonly load: () => Promise<QuotaState>
+  /** 每次真正抓到新额度时回调，用于广播给所有 TUI。 */
+  readonly onRefreshed?: (state: QuotaSuccess) => Promise<void>
+  readonly now?: () => number
+  readonly ttlMs?: number
+}
+
+/**
+ * 额度是账号级数据，多个 TUI 会并发读：TTL 缓存 + 单飞合并上游请求。
+ * 失败不缓存、不回调：某个窗口的一次网络抖动不能把其他窗口已拿到的正常额度改成「获取失败」。
+ */
+export function createQuotaCache(options: QuotaCacheOptions) {
+  const now = options.now ?? Date.now
+  const ttlMs = options.ttlMs ?? CACHE_TTL_MS
+  let cache: { readonly state: QuotaSuccess; readonly at: number } | undefined
+  /** 账号代次。invalidate 之后，旧代次仍在途的抓取属于旧账号，结果不得再进缓存或广播。 */
+  let generation = 0
+  let inFlight: { readonly generation: number; readonly promise: Promise<QuotaState> } | undefined
+
+  const refresh = (): Promise<QuotaState> => {
+    if (inFlight?.generation === generation) return inFlight.promise
+    const started = generation
+    const promise = (async () => {
+      const state = await options.load()
+      if (state.success && started === generation) {
+        cache = { state, at: now() }
+        // 这里兜住 onRefreshed 的异常：get() 才能始终以 Result 返回。虽然 index.ts 的实现自己也 catch 了，
+        // 但那是调用方的日志策略，不能当作契约——没有这层兜底，一次广播异常会让 RPC get 直接 reject。
+        await options.onRefreshed?.(state)?.catch(() => undefined)
+      }
+      return state
+    })()
+    inFlight = { generation: started, promise }
+    // 只清理自己：期间若已 invalidate，inFlight 可能已经指向新一轮抓取。
+    const settle = () => {
+      if (inFlight?.promise === promise) inFlight = undefined
+    }
+    void promise.then(settle, settle)
+    return promise
+  }
+
+  return {
+    get: async (): Promise<QuotaState> => (cache && now() - cache.at < ttlMs ? cache.state : refresh()),
+    refresh,
+    /** 账号变化时调用：旧账号的额度不能留给新账号，也不必等 TTL 自然过期。 */
+    invalidate: () => {
+      cache = undefined
+      generation++
+    },
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

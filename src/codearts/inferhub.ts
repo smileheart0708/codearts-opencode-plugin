@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
-import { networkInterfaces } from "node:os"
 import { IDE_NAME, IDE_VERSION, LANGUAGE, PLUGIN_NAME, PLUGIN_VERSION } from "../constants.js"
-import { pickLocalIPv4 } from "./session.js"
+import { localIPv4 } from "./session.js"
 
 const CLIENT_TYPE = "IDE"
 const PRIMARY_FUNCTION = "agent"
@@ -63,7 +62,7 @@ export async function applyInferhubContext(request: Request, context: InferhubCo
     "model-id": context.modelID,
     // SessionHttpRequest.model 是 Model.Ref（只有 id/providerID），没有展示名，model-name 只能用 id 顶替。
     "model-name": encodeURIComponent(context.modelID),
-    "client-ip": pickLocalIPv4(networkInterfaces()),
+    "client-ip": localIPv4(),
     "plugin-name": PLUGIN_NAME,
     "plugin-version": PLUGIN_VERSION,
     "ide-name": IDE_NAME,

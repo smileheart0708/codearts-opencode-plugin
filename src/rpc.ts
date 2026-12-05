@@ -1,10 +1,38 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { QuotaSummary } from "./codearts/quota.js"
-import type { WelfareCampaign, WelfareClaimData } from "./codearts/welfare.js"
+import type { WelfareCampaign, WelfareClaimAction, WelfareClaimData } from "./codearts/welfare.js"
 import { ERROR_CODES, fail, ok, type ErrorCode, type Result, type ResultError } from "./result.js"
 
 export { ERROR_CODES, fail, ok }
 export type { ErrorCode, Result, ResultError }
+
+/**
+ * JSON schema 字面量与领域类型之间的编译期关联。
+ * SDK 对纯 JSON schema 定义的 RPC 只给出 unknown，类型与 schema 漂移要到运行期才以
+ * rpc.invalid_output 暴露（schema 是 additionalProperties: false）。下面的 data schema 都
+ * `satisfies SchemaFor<类型>`：字段增删或类型不符会直接报编译错误。
+ * 只覆盖本项目用到的子集：object / array / 字符串枚举 / 基本类型。
+ */
+type SchemaNode<T> = [T] extends [string]
+  ? string extends T
+    ? { type: "string" }
+    : { type: "string"; enum: readonly T[] }
+  : [T] extends [number]
+    ? { type: "number" }
+    : [T] extends [boolean]
+      ? { type: "boolean" }
+      : [T] extends [readonly (infer Item)[]]
+        ? { type: "array"; items: SchemaNode<Item> }
+        : [T] extends [object]
+          ? SchemaFor<T>
+          : never
+
+type SchemaFor<T> = {
+  type: "object"
+  properties: { [K in keyof T]-?: SchemaNode<T[K]> }
+  required: readonly (keyof T)[]
+  additionalProperties: false
+}
 
 /** 积分查询与事件推送的统一返回契约；未登录或上游抖动通过 `success: false` 表达而非让 RPC reject。 */
 export type QuotaResult = Result<QuotaSummary>
@@ -28,7 +56,7 @@ const ResultErrorSchema = {
   },
   required: ["code", "message"],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<ResultError>
 
 /**
  * 统一判别联合 JSON Schema：顶层显式声明 `type: "object"` 以满足 RPC 事件契约要求，
@@ -89,7 +117,7 @@ const QuotaSummarySchema = {
     "resetDate",
   ],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<QuotaSummary>
 
 const QuotaResultSchema = resultSchema(QuotaSummarySchema)
 
@@ -118,7 +146,7 @@ const WelfareClaimActionSchema = {
   },
   required: ["benefitId", "benefitText", "status", "actionText"],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<WelfareClaimAction>
 
 const WelfareCampaignSchema = {
   type: "object",
@@ -143,7 +171,7 @@ const WelfareCampaignSchema = {
     "claimActions",
   ],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<WelfareCampaign>
 
 const WelfareListDataSchema = {
   type: "object",
@@ -152,7 +180,7 @@ const WelfareListDataSchema = {
   },
   required: ["campaigns"],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<WelfareListData>
 
 const WelfareClaimDataSchema = {
   type: "object",
@@ -162,7 +190,7 @@ const WelfareClaimDataSchema = {
   },
   required: ["status", "amount"],
   additionalProperties: false,
-} as const
+} as const satisfies SchemaFor<WelfareClaimData>
 
 const WelfareResultSchema = resultSchema(WelfareListDataSchema)
 const WelfareClaimResultSchema = resultSchema(WelfareClaimDataSchema)

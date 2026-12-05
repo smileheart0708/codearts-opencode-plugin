@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { CatalogModel } from "./codearts/catalog.js"
-import { loadCatalog } from "./index.js"
+import { commitCatalog, loadCatalog, type CatalogState } from "./index.js"
 
 const SNAPSHOT: readonly CatalogModel[] = [
   {
@@ -105,5 +105,40 @@ test("fills cached strengths for models a partial response omitted", async () =>
   assert.deepEqual(
     models.map((model) => model.thinkingStrengths),
     [["high"], ["max"]],
+  )
+})
+
+type Connection = { readonly type: "credential"; readonly id: string }
+const CONNECTION_A: Connection = { type: "credential", id: "cred_a" }
+const signedOut: CatalogState<Connection> = { models: [], connection: undefined }
+const signedIn: CatalogState<Connection> = { models: SNAPSHOT, connection: CONNECTION_A }
+
+test("commitCatalog switches the catalog and its connection in one step", () => {
+  // 换号：即使两个账号的目录一模一样，来源连接变了也必须 reload，
+  // 否则旧账号的目录仍挂在旧连接上、被核心过滤成「没有模型」。
+  const next: CatalogState<Connection> = { models: SNAPSHOT, connection: { type: "credential", id: "cred_b" } }
+
+  const committed = commitCatalog(signedIn, next)
+
+  assert.equal(committed.state, next)
+  assert.equal(committed.changed, true)
+})
+
+test("commitCatalog reports no change for an identical refresh", () => {
+  // 快照回退或目录未变时拿到的是新对象，但内容一致：不值得再 reload 一次。
+  const committed = commitCatalog(signedIn, { models: [{ ...SNAPSHOT[0]! }], connection: CONNECTION_A })
+
+  assert.equal(committed.changed, false)
+})
+
+test("commitCatalog reports a change for sign-in, sign-out and catalog updates", () => {
+  assert.equal(commitCatalog(signedOut, signedIn).changed, true)
+  assert.equal(commitCatalog(signedIn, signedOut).changed, true)
+  assert.equal(
+    commitCatalog(signedIn, {
+      models: [{ ...SNAPSHOT[0]!, thinkingStrengths: ["high"] }],
+      connection: CONNECTION_A,
+    }).changed,
+    true,
   )
 })

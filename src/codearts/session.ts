@@ -125,6 +125,33 @@ export function pickLocalIPv4(interfaces: Readonly<Record<string, readonly Inter
   return candidates[0]?.address ?? ""
 }
 
+const IP_CACHE_TTL_MS = 60_000
+
+/**
+ * 带缓存的本机 IPv4。`os.networkInterfaces()` 是同步系统调用（单次毫秒级），而它位于每个
+ * 模型请求的路径上（inferhub 的 client-ip）；本机地址基本不变，按 TTL 复用。
+ * 没取到地址时不缓存：网卡恢复后不必再空等一个 TTL。
+ */
+export function createLocalIPv4(
+  deps: {
+    readonly interfaces: () => Readonly<Record<string, readonly InterfaceInfo[] | undefined>>
+    readonly now?: () => number
+  } = { interfaces: networkInterfaces },
+  ttlMs = IP_CACHE_TTL_MS,
+) {
+  const now = deps.now ?? Date.now
+  let cached: { readonly value: string; readonly at: number } | undefined
+  return () => {
+    const at = now()
+    if (cached && at - cached.at < ttlMs) return cached.value
+    const value = pickLocalIPv4(deps.interfaces())
+    if (value !== "") cached = { value, at }
+    return value
+  }
+}
+
+export const localIPv4 = createLocalIPv4()
+
 function reportError(error: unknown): void {
   // 诊断默认关闭：登出是尽力通知，失败不能影响本地清理，也不能把响应内容带进日志。
   if (process.env.CODEARTS_DEBUG !== "1") return

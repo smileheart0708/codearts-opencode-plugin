@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import {
   API_BASE_URL,
   IDE_NAME,
@@ -155,6 +156,16 @@ export function parseModels(payload: unknown): readonly CatalogModel[] {
     })
   }
   return models
+}
+
+/**
+ * 目录是否实质未变：按值比较，对象身份与键序无关，数组顺序参与比较（它决定展示顺序）。
+ * 用 isDeepStrictEqual 而不是 JSON.stringify：快照解码与目录解析构造对象的字段顺序不同，文本比较会把同一份目录误判为变化。
+ * 逐字段手写比较省略了它：新增 CatalogModel 字段时漏加一行会静默变成「目录变了却不 reload」，按值比较没有这个漂移点。
+ * 它比较键集，所以两侧生产者必须一致地「缺省即不写该键」（parseModels、fromSnapshot 都如此）；万一键集不一致只会多一次 reload，不会丢模型。
+ */
+export function sameCatalog(a: readonly CatalogModel[], b: readonly CatalogModel[]): boolean {
+  return isDeepStrictEqual(a, b)
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
