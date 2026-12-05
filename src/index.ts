@@ -23,8 +23,6 @@ export default Plugin.define({
   setup: async (ctx) => {
     type ActiveConnection = NonNullable<Awaited<ReturnType<typeof ctx.integration.connection.active>>>
 
-    let state: CatalogState<ActiveConnection> = { models: [], connection: undefined }
-
     // 快照按连接 id 而不是 userID：id 在 token 刷新后不变，且不需要先 resolve 成功就能定位。
     const snapshotKey = (connection: ActiveConnection) =>
       connection.type === "credential" ? `${SNAPSHOT_PREFIX}${connection.id}` : undefined
@@ -34,13 +32,24 @@ export default Plugin.define({
       return fromSnapshot(value)
     }
 
-    const restoreSnapshot = async () => {
-      const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
-      const key = connection ? snapshotKey(connection) : undefined
-      return { connection, key, models: key ? await readSnapshot(key) : [] }
-    }
+    const catalog = createCatalogSync<ActiveConnection>({
+      active: () => ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined),
+      readSnapshot: async (connection) => {
+        const key = connection ? snapshotKey(connection) : undefined
+        return key ? readSnapshot(key) : []
+      },
+      resolveAccess: async (connection) => {
+        const credential = await ctx.integration.connection.resolve(connection)
+        return credential?.type === "oauth" ? credential.access : undefined
+      },
+      fetch: async (access) => fetchCatalog(decodeAccess(access)),
+      save: async (connection, models) => {
+        const key = snapshotKey(connection)
+        if (key) await ctx.storage.set(key, toSnapshot(models))
+      },
+    })
 
-    // 先注册 integration，否则首次 load 时 active() 还看不到已保存的登录。
+    // 先注册 integration，否则随后读快照时 active() 还看不到已保存的登录。
     const method = createOAuthMethod()
     await ctx.integration.transform((editor) => {
       editor.update(INTEGRATION_ID, (integration) => {
@@ -49,34 +58,12 @@ export default Plugin.define({
       editor.method.update(method)
     })
 
-    /** 刷新目录；返回目录或来源连接是否有变化，调用方据此决定要不要 reload。 */
-    const load = async (): Promise<boolean> => {
-      const { connection, key, models } = await restoreSnapshot()
-      const next = await loadCatalog({
-        snapshot: models,
-        resolveAccess: async () => {
-          if (!connection) return undefined
-          const credential = await ctx.integration.connection.resolve(connection)
-          return credential?.type === "oauth" ? credential.access : undefined
-        },
-        fetch: async (access) => fetchCatalog(decodeAccess(access)),
-        save: async (fetched) => {
-          if (!key) return
-          await ctx.storage.set(key, toSnapshot(fetched))
-        },
-      })
-      const committed = commitCatalog(state, { models: next, connection })
-      state = committed.state
-      return committed.changed
-    }
-
     // setup 会阻塞 core 的首次模型请求（plugins.awaitActivation），这里只用本地快照注册；
     // 目录请求交给下面的后台 refresh，避免网络慢时首次提示一直等待。
-    const restored = await restoreSnapshot()
-    state = { models: restored.models, connection: restored.connection }
-
+    await catalog.bootstrap()
     await ctx.provider.transform((editor) => {
-      editor.add({ info: providerInfo, models: toModelInfo(state.models), sourceConnection: state.connection })
+      const current = catalog.state()
+      editor.add({ info: providerInfo, models: toModelInfo(current.models), sourceConnection: current.connection })
     })
 
     const chatSession = await registerChatSession(ctx)
@@ -162,21 +149,10 @@ export default Plugin.define({
     publishWelfare = (state) => welfareRegistration.events.emit("updated", state)
 
     const controller = new AbortController()
-    let refreshing = false
-    let queued = false
     const refresh = async () => {
-      if (refreshing) {
-        queued = true
-        return
-      }
-      refreshing = true
-      do {
-        queued = false
-        // 目录与连接都没变时不 reload：reload 会重跑本 location 上所有 provider 的 transform，
-        // 并向全部客户端推送一次模型更新；注册 transform 时核心已经应用过一遍当前目录。
-        if (await load().catch(() => false)) await ctx.provider.reload().catch(() => undefined)
-      } while (queued)
-      refreshing = false
+      // 目录与连接都没变时不 reload：reload 会重跑本 location 上所有 provider 的 transform，
+      // 并向全部客户端推送一次模型更新；注册 transform 时核心已经应用过一遍当前目录。
+      if (await catalog.refresh()) await ctx.provider.reload().catch(() => undefined)
     }
     // 启动时先用快照注册，再后台补齐目录；事件到达时同样走 refresh。
     // 两者都会重新读取连接与快照：setup 执行期间登录状态可能已经变化。
@@ -211,29 +187,37 @@ type CatalogLoader = {
   readonly save: (models: readonly CatalogModel[]) => Promise<void>
 }
 
-/** 目录与它所属的来源连接；两者必须作为整体切换，见 commitCatalog。 */
-export type CatalogState<Connection> = {
+export type CatalogLoad = {
   readonly models: readonly CatalogModel[]
-  readonly connection: Connection | undefined
+  /** 是否真的从服务端拿到了目录；false 表示本次退回了快照（拿不到凭据、请求失败或返回空列表）。 */
+  readonly fetched: boolean
 }
 
 /**
- * 把一次刷新结果并入目录状态，返回新状态以及目录或来源连接是否真的变了。
+ * 连接的身份字段：凭据看 id，环境变量看 name；label、status 变化不影响目录属于谁，
+ * 核心判定「模型是否仍属于当前账号」时同样只看身份。
  *
- * transform 回调会在任意一次 provider.reload 时整体读取目录与来源连接。若先换连接、后换目录，
- * 换号窗口内就会把旧账号的目录挂到新账号的连接上，所以这里一次性替换。
- * 没变化时调用方不应 reload：reload 会重跑本 location 上所有 provider 的 transform，
- * 并向全部客户端推送一次模型更新。连接身份只看类型与 id，核心判定「模型是否仍属于当前账号」时同样如此。
+ * 本插件只注册 OAuth method，active() 现实里只会返回 credential 连接；保留 name 判定是为了
+ * 以后接 env method 时，切换环境变量不会因为两边都没有 id 而被当成同一个连接、漏掉 reload。
  */
-export function commitCatalog<Connection extends { readonly type: string; readonly id?: string }>(
-  previous: CatalogState<Connection>,
-  next: CatalogState<Connection>,
-) {
-  const changed =
-    !sameCatalog(previous.models, next.models) ||
-    previous.connection?.type !== next.connection?.type ||
-    previous.connection?.id !== next.connection?.id
-  return { state: next, changed }
+type ConnectionIdentity = { readonly type: string; readonly id?: string; readonly name?: string }
+
+function sameConnection<Connection extends ConnectionIdentity>(
+  a: Connection | undefined,
+  b: Connection | undefined,
+): boolean {
+  return a?.type === b?.type && a?.id === b?.id && a?.name === b?.name
+}
+
+/**
+ * 目录与它所属的来源连接；两者必须作为整体切换。
+ *
+ * transform 回调会在任意一次 provider.reload 时整体读取这两个字段，若先换连接、后换目录，
+ * 换号窗口内就会把旧账号的目录挂到新账号的连接上。
+ */
+export type CatalogState<Connection> = {
+  readonly models: readonly CatalogModel[]
+  readonly connection: Connection | undefined
 }
 
 /**
@@ -241,19 +225,93 @@ export function commitCatalog<Connection extends { readonly type: string; readon
  * 若改成先 resolve 再读快照，刷新失败就会退回空列表，已有模型会从界面上消失。
  * fetch/save 失败同样退回快照，一次目录请求不应让已登录用户失去可用模型。
  */
-export async function loadCatalog(input: CatalogLoader): Promise<readonly CatalogModel[]> {
+export async function loadCatalog(input: CatalogLoader): Promise<CatalogLoad> {
   const access = await input.resolveAccess().catch(() => undefined)
-  if (access === undefined) return input.snapshot
+  if (access === undefined) return { models: input.snapshot, fetched: false }
   try {
     const fetched = await input.fetch(access)
-    if (fetched.models.length === 0) return input.snapshot
+    // 空列表按失败处理：不让服务端异常返回的空目录覆盖已有模型，也不把它记成「已拉到」。
+    if (fetched.models.length === 0) return { models: input.snapshot, fetched: false }
     const models = fetched.thinkingComplete
       ? fetched.models
       : mergeThinkingStrengths(fetched.models, input.snapshot)
     await input.save(models).catch(() => undefined)
-    return models
+    return { models, fetched: true }
   } catch {
-    return input.snapshot
+    return { models: input.snapshot, fetched: false }
+  }
+}
+
+export type CatalogSyncOptions<Connection extends ConnectionIdentity> = {
+  /** 当前生效的来源连接；未登录或查询失败时为 undefined。 */
+  readonly active: () => Promise<Connection | undefined>
+  /** 读取某个连接上一次保存的快照；该连接没有快照（或未登录）时返回空数组。 */
+  readonly readSnapshot: (connection: Connection | undefined) => Promise<readonly CatalogModel[]>
+  readonly resolveAccess: (connection: Connection) => Promise<string | undefined>
+  readonly fetch: (access: string) => Promise<CatalogFetch>
+  readonly save: (connection: Connection, models: readonly CatalogModel[]) => Promise<void>
+}
+
+/**
+ * 目录与来源连接的同步器：setup 先用快照注册，之后每次 refresh 重新读取连接并按需拉取目录。
+ *
+ * 目录只取决于来源连接，用同一个连接成功拉过之后，再来的事件只核对连接、不重复请求。
+ * 这类重复通知很多：integration.updated 每个位置启动都会发一次，负载为空、分不清来源，
+ * 进程里每个已启动位置的本插件实例都会收到；登录时连发的 updated + switched、改标签也都是同一连接。
+ * 不核对的话，进程里每多一个已启动的位置，一次启动就多拉一轮目录。
+ * 退回快照（请求失败、拿不到凭据、空列表）时不记录，下一个事件会重试，网络抖动不会让目录停在旧快照上。
+ * 代价是同一进程内不再主动刷新目录：服务端新增模型要等换号、新位置启动或进程重启才可见。
+ */
+export function createCatalogSync<Connection extends ConnectionIdentity>(options: CatalogSyncOptions<Connection>) {
+  let state: CatalogState<Connection> = { models: [], connection: undefined }
+  /** 上一次真正从服务端拉到目录所用的连接；退回快照时清空，让下一个事件重试。 */
+  let loaded: Connection | undefined
+  let running = false
+  let queued = false
+
+  const load = async (): Promise<boolean> => {
+    const connection = await options.active()
+    if (loaded && sameConnection(connection, loaded)) return false
+    const next = await loadCatalog({
+      // 快照先于 resolve 读出，原因见 loadCatalog。
+      snapshot: await options.readSnapshot(connection),
+      resolveAccess: () => (connection ? options.resolveAccess(connection) : Promise.resolve(undefined)),
+      fetch: options.fetch,
+      save: (models) => (connection ? options.save(connection, models) : Promise.resolve()),
+    })
+    // 目录与连接一起换：分两步写会留下「新连接 + 旧目录」的中间态，reload 读到就会错配。
+    const changed = !sameCatalog(state.models, next.models) || !sameConnection(state.connection, connection)
+    state = { models: next.models, connection }
+    loaded = next.fetched ? connection : undefined
+    return changed
+  }
+
+  return {
+    /** 只用本地快照初始化状态，不发网络请求；setup 期间调用。 */
+    bootstrap: async (): Promise<void> => {
+      const connection = await options.active()
+      state = { models: await options.readSnapshot(connection), connection }
+    },
+    state: (): CatalogState<Connection> => state,
+    /**
+     * 重新读取连接并按需拉取目录，返回这一轮里目录或来源连接是否变过。
+     * 进行中再被调用时合并为一次排队重跑并立即返回 false：事件只说明「可能变了」，
+     * 要等当前这次读完才能判断，是否 reload 由这一轮的调用方负责。
+     */
+    refresh: async (): Promise<boolean> => {
+      if (running) {
+        queued = true
+        return false
+      }
+      running = true
+      let changed = false
+      do {
+        queued = false
+        changed = (await load().catch(() => false)) || changed
+      } while (queued)
+      running = false
+      return changed
+    },
   }
 }
 
