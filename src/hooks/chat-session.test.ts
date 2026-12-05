@@ -95,12 +95,12 @@ test("leaves non-CodeArts credentials untouched", async () => {
   assert.equal(value.headers.get("user-session-id"), null)
 })
 
-test("applies the official inferhub context before signing", async () => {
+test("uses the opencode session title as the request label", async () => {
   let signed: Request | undefined
   const hook = createChatRequestHook<string>({
     resolveRoot: async () => "ses_root",
-    resolveParent: async () => "ses_parent",
-    promptContext: () => ({ messageID: "msg_123", label: "hello" }),
+    resolveSession: async () => ({ parentID: "ses_parent", title: " reverse session work " }),
+    promptContext: () => ({ messageID: "msg_123" }),
     ensureLease: async () => undefined,
     sign: async (value) => {
       signed = value
@@ -119,9 +119,61 @@ test("applies the official inferhub context before signing", async () => {
   assert.equal(signed.headers.get("x-ot-parent-session-id"), "ses_parent")
   assert.equal(signed.headers.get("user-session-id"), "ses_parent")
   assert.equal(signed.headers.get("user-msg-id"), "msg_123")
-  assert.equal(signed.headers.get("x-user-prompt-label"), "hello")
+  assert.equal(signed.headers.get("x-user-prompt-label"), "reverse session work")
   assert.equal(signed.headers.get("x-ot-client-type"), "IDE")
   assert.equal(signed.headers.get("model-id"), "deepseek-v4")
   const body = JSON.parse(await signed.text()) as Record<string, unknown>
-  assert.equal(body.user_prompt, "hello")
+  assert.equal(body.user_prompt, "reverse session work")
+})
+
+test("omits the request label when the session has no title", async () => {
+  let signed: Request | undefined
+  const hook = createChatRequestHook<string>({
+    resolveRoot: async () => "ses_root",
+    resolveSession: async () => ({ parentID: "", title: undefined }),
+    promptContext: () => ({ messageID: "msg_123" }),
+    ensureLease: async () => undefined,
+    sign: async (value) => {
+      signed = value
+    },
+  })
+
+  await hook({
+    sessionID: "ses_root",
+    kind: "primary",
+    model: { id: "deepseek-v4" },
+    request: request(),
+  })
+
+  assert.ok(signed)
+  assert.equal(signed.headers.get("x-user-prompt-label"), null)
+  const body = JSON.parse(await signed.text()) as Record<string, unknown>
+  assert.equal("user_prompt" in body, false)
+})
+
+test("caps the session title label without splitting a surrogate pair", async () => {
+  let signed: Request | undefined
+  const hook = createChatRequestHook<string>({
+    resolveRoot: async () => "ses_root",
+    resolveSession: async () => ({ parentID: "", title: "a".repeat(99) + "😀" + "tail" }),
+    promptContext: () => ({ messageID: "msg_123" }),
+    ensureLease: async () => undefined,
+    sign: async (value) => {
+      signed = value
+    },
+  })
+
+  await hook({
+    sessionID: "ses_root",
+    kind: "primary",
+    model: { id: "deepseek-v4" },
+    request: request(),
+  })
+
+  assert.ok(signed)
+  const body = JSON.parse(await signed.text()) as Record<string, unknown>
+  const label = body.user_prompt as string
+  assert.equal(Array.from(label).length, 100)
+  assert.ok(label.endsWith("😀"))
+  assert.doesNotMatch(label, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/)
 })

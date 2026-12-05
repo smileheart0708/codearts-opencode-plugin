@@ -7,7 +7,7 @@ import type { SigningCredential } from "../codearts/signer.js"
 import { INTEGRATION_ID, PROVIDER_ID } from "../constants.js"
 import { decodeAccess } from "../credentials.js"
 import { createLeaseManager, parsePersistedLeases, toPersistedLeases, type PersistedLease } from "../session/lease.js"
-import { createPromptContexts, promptLabel, type PromptContext } from "../session/prompt.js"
+import { createPromptContexts, type PromptContext } from "../session/prompt.js"
 import { createRootResolver } from "../session/root.js"
 import { credentialFromRequest, signRequest } from "./chat.js"
 
@@ -15,6 +15,7 @@ const STORAGE_PREFIX = "codearts/heartbeat/"
 const HEARTBEAT_TIMEOUT_MS = 5_000
 const FIRST_BUSY_TIMEOUT_MS = 2_000
 const RECONNECT_DELAY_MS = 1_000
+const MAX_PROMPT_LABEL_LENGTH = 100
 
 const EVENT_TYPES = [
   "session.execution.started",
@@ -36,11 +37,21 @@ export type ChatRequestHookEvent<ID extends string> = {
 
 export type ChatRequestHookOptions<ID extends string> = {
   readonly resolveRoot: (sessionID: ID) => Promise<ID>
-  readonly resolveParent?: (sessionID: ID) => Promise<string>
+  readonly resolveSession?: (sessionID: ID) => Promise<{ readonly parentID: string; readonly title?: string }>
   readonly promptContext?: (sessionID: ID, root: ID) => PromptContext | undefined
   readonly ensureLease: (root: ID, credential: SigningCredential) => Promise<void>
   readonly sign: (request: Request) => Promise<void>
   readonly firstBusyTimeoutMs?: number
+}
+
+/**
+ * 官方客户端把 x-user-prompt-label / user_prompt 截断到 100 字符上限。
+ * opencode 自动生成的标题已在 title.ts 里限制到 100（TextBoundary.head(97)+"..."），
+ * 但手动重命名不经过该截断，标题仍可能超长，因此这里再兜底。
+ * 按码点截断，避免按 UTF-16 码元切断代理对、令 encodeURIComponent 抛 URIError。
+ */
+function requestLabel(title: string | undefined): string {
+  return Array.from((title ?? "").trim()).slice(0, MAX_PROMPT_LABEL_LENGTH).join("")
 }
 
 /**
@@ -53,7 +64,8 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
     if (!credential) return
 
     const root = await options.resolveRoot(event.sessionID)
-    const parent = (await options.resolveParent?.(event.sessionID).catch(() => undefined)) ?? ""
+    const sessionInfo = await options.resolveSession?.(event.sessionID).catch(() => undefined)
+    const parent = sessionInfo?.parentID ?? ""
     event.request.headers.set("user-session-id", parent || event.sessionID)
 
     if (event.kind === "primary") {
@@ -70,7 +82,7 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
       sessionID: event.sessionID,
       parentSessionID: parent,
       messageID: prompt?.messageID ?? "",
-      promptLabel: prompt?.label ?? "",
+      promptLabel: requestLabel(sessionInfo?.title),
       modelID: event.model?.id ?? "",
       primary: event.kind === "primary",
       kind: event.kind,
@@ -88,10 +100,11 @@ export async function registerChatSession(ctx: Context) {
   const promptHook = await ctx.session.hook("prompt", async (event) => {
     // prompt hook 无法按 provider 注册；只为 CodeArts 保存上下文，避免记录其他 provider 的提示文本。
     // 只查 active，不 resolve：resolve 可能触发 token 刷新，不能放在每次输入的路径上。
+    // 这里只缓存 messageID；请求标签改用会话标题，避免多消息/子会话交错时取到过期 prompt 文本。
     const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
     if (!connection) return
     const root = await roots.resolve(event.sessionID)
-    prompts.remember(event.sessionID, root, event.messageID, promptLabel(event.prompt))
+    prompts.remember(event.sessionID, root, event.messageID)
   })
   const locationID =
     ctx.location.workspaceID === undefined
@@ -126,8 +139,11 @@ export async function registerChatSession(ctx: Context) {
     "http.request",
     createChatRequestHook({
       resolveRoot: roots.resolve,
-      resolveParent: async (sessionID) =>
-        (await ctx.session.get({ sessionID }).catch(() => undefined))?.parentID ?? "",
+      // 一次 session.get 同时取 parentID 与 title：前者写 user-session-id，后者作为请求标签。
+      resolveSession: async (sessionID) => {
+        const info = await ctx.session.get({ sessionID }).catch(() => undefined)
+        return { parentID: info?.parentID ?? "", title: info?.title }
+      },
       promptContext: (sessionID, root) => prompts.get(sessionID, root),
       ensureLease: (root, credential) => leases.ensure(root, credential),
       sign: signRequest,
