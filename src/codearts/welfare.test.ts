@@ -177,13 +177,17 @@ test("claim/confirm results are read from the business code", () => {
       message: "ok",
       data: { campaignId: 34, status: "CONFIRMED", totalAmount: 100 },
     }),
-    { ok: true, message: "ok", status: "CONFIRMED", amount: 100 },
+    { success: true, data: { status: "CONFIRMED", amount: 100 }, error: null },
   )
   assert.deepEqual(readClaimResult({ code: 40001, message: "已领取过", data: null }), {
-    ok: false,
-    message: "已领取过",
-    status: "",
-    amount: 0,
+    success: false,
+    data: null,
+    error: { code: "rejected", message: "已领取过" },
+  })
+  assert.deepEqual(readClaimResult("invalid"), {
+    success: false,
+    data: null,
+    error: { code: "invalid_response", message: "CodeArts 福利响应格式不正确" },
   })
 })
 
@@ -234,7 +238,7 @@ test("claimWelfare claims then confirms with the official bodies", async () => {
   })
   try {
     const result = await claimWelfare(CREDENTIAL, { campaignId: 34 })
-    assert.deepEqual(result, { ok: true, message: "ok", status: "CONFIRMED", amount: 100 })
+    assert.deepEqual(result, { success: true, data: { status: "CONFIRMED", amount: 100 }, error: null })
     assert.deepEqual(
       calls.map((call) => call.path),
       ["/v1/ops/claim", "/v1/ops/confirm"],
@@ -258,10 +262,9 @@ test("a rejected claim never reaches confirm", async () => {
   try {
     const result = await claimWelfare(CREDENTIAL, { campaignId: 34 })
     assert.deepEqual(result, {
-      ok: false,
-      message: "尚未到达权益刷新时间，暂时无法领取",
-      status: "",
-      amount: 0,
+      success: false,
+      data: null,
+      error: { code: "rejected", message: "尚未到达权益刷新时间，暂时无法领取" },
     })
     assert.deepEqual(paths, ["/v1/ops/claim"])
   } finally {
@@ -279,10 +282,9 @@ test("a failed confirm reports the benefit as claimed, not as a failed claim", a
   try {
     const result = await claimWelfare(CREDENTIAL, { campaignId: 34 })
     assert.deepEqual(result, {
-      ok: false,
-      message: "已领取，确认到账失败：确认失败",
-      status: "CLAIMED",
-      amount: 100,
+      success: false,
+      data: null,
+      error: { code: "confirm_failed", message: "已领取，确认到账失败：确认失败" },
     })
   } finally {
     restore()

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { API_BASE_URL, LANGUAGE, USER_AGENT } from "../constants.js"
+import { CodedError, fail, ok, toResultError, type Result } from "../result.js"
 import { requestJSON } from "./http.js"
 import type { SigningCredential } from "./signer.js"
 
@@ -41,13 +42,13 @@ export type WelfareCampaign = {
   readonly claimActions: readonly WelfareClaimAction[]
 }
 
-export type WelfareClaimResult = {
-  readonly ok: boolean
-  readonly message: string
-  /** CLAIMED / CONFIRMED / CONSUMED；失败时为空串。 */
+export type WelfareClaimData = {
+  /** CLAIMED / CONFIRMED / CONSUMED。 */
   readonly status: string
   readonly amount: number
 }
+
+export type WelfareClaimResult = Result<WelfareClaimData>
 
 /**
  * 官方 `Nx()` 的业务头，逐字复刻：只有这五个进 SignedHeaders。
@@ -84,8 +85,8 @@ export async function fetchWelfare(credential: SigningCredential): Promise<reado
 
 export function parseWelfare(payload: unknown): readonly WelfareCampaign[] {
   const root = asRecord(payload)
-  if (!root) throw new Error("CodeArts 福利响应格式不正确")
-  if (asNumber(root.code) !== 0) throw new Error(asString(root.message) || "CodeArts 福利请求失败")
+  if (!root) throw new CodedError("invalid_response", "CodeArts 福利响应格式不正确")
+  if (asNumber(root.code) !== 0) throw new CodedError("rejected", asString(root.message) || "CodeArts 福利请求失败")
   const items = asRecord(root.data)?.items
   if (!Array.isArray(items)) return []
   const campaigns: WelfareCampaign[] = []
@@ -107,27 +108,18 @@ export async function claimWelfare(
   input: { campaignId: number; benefitId?: string },
 ): Promise<WelfareClaimResult> {
   const claimed = await claimCampaign(credential, input)
-  if (!claimed.ok) return claimed
-  const confirmed = await confirmCampaign(credential, input).catch(
-    (error: unknown): WelfareClaimResult => ({
-      ok: false,
-      message: error instanceof Error ? error.message : "确认到账失败",
-      status: claimed.status,
-      amount: claimed.amount,
-    }),
-  )
+  if (!claimed.success) return claimed
+  const confirmed = await confirmCampaign(credential, input).catch((error: unknown): WelfareClaimResult => {
+    const mapped = toResultError(error, "确认到账失败")
+    return fail(mapped.code, mapped.message)
+  })
   // 权益已经领到（CLAIMED），只是没确认到账；如实回报，不要谎报成领取失败。
-  if (!confirmed.ok) {
-    return {
-      ok: false,
-      message: `已领取，确认到账失败：${confirmed.message}`,
-      status: claimed.status,
-      amount: claimed.amount,
-    }
+  if (!confirmed.success) {
+    return fail("confirm_failed", `已领取，确认到账失败：${confirmed.error.message}`)
   }
   // 金额只能取 claim 的结果：confirm 返回的是**该活动最早一笔待确认记录**（实测金额/时间都是旧的），
   // 官方 UI 也只拿它判断 status，不展示金额。
-  return { ok: true, message: confirmed.message, status: confirmed.status, amount: claimed.amount }
+  return ok({ status: confirmed.data.status, amount: claimed.data.amount })
 }
 
 export async function claimCampaign(
@@ -173,20 +165,18 @@ export function idempotentKey(input: { campaignId: number; benefitId?: string })
   return `claim_${input.campaignId}_${input.benefitId ?? "all"}_${Date.now()}`
 }
 
-/** claim/confirm 都是 HTTP 200 + 业务码：code!==0 表示业务失败，message 可直接给用户看。 */
+/** claim/confirm 都是 HTTP 200 + 业务码：code!==0 表示业务失败，error.message 可直接给用户看。 */
 export function readClaimResult(payload: unknown): WelfareClaimResult {
   const root = asRecord(payload)
-  if (!root) return { ok: false, message: "CodeArts 福利响应格式不正确", status: "", amount: 0 }
+  if (!root) return fail("invalid_response", "CodeArts 福利响应格式不正确")
   if (asNumber(root.code) !== 0) {
-    return { ok: false, message: asString(root.message) || "领取失败", status: "", amount: 0 }
+    return fail("rejected", asString(root.message) || "领取失败")
   }
   const data = asRecord(root.data)
-  return {
-    ok: true,
-    message: asString(root.message),
+  return ok({
     status: asString(data?.status),
     amount: asNumber(data?.totalAmount) ?? 0,
-  }
+  })
 }
 
 function parseCampaign(value: unknown): WelfareCampaign | undefined {

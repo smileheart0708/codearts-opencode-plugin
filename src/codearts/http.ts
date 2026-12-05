@@ -1,3 +1,4 @@
+import { CodedError } from "../result.js"
 import { signedHeaders, type SigningCredential } from "./signer.js"
 
 const REQUEST_TIMEOUT_MS = 15_000
@@ -37,12 +38,12 @@ export async function requestJSON(input: JsonRequest): Promise<unknown> {
   })
   const text = await response.text()
   if (!response.ok) {
-    throw new Error(`CodeArts ${input.url.pathname} returned ${response.status}: ${truncate(text)}`)
+    throw new CodedError("upstream", `CodeArts ${input.url.pathname} returned ${response.status}: ${truncate(text)}`)
   }
   try {
     return JSON.parse(text)
   } catch {
-    throw new Error(`CodeArts ${input.url.pathname} returned invalid JSON`)
+    throw new CodedError("invalid_response", `CodeArts ${input.url.pathname} returned invalid JSON`)
   }
 }
 

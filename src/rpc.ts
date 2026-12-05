@@ -1,52 +1,70 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { QuotaSummary } from "./codearts/quota.js"
-import type { WelfareCampaign } from "./codearts/welfare.js"
+import type { WelfareCampaign, WelfareClaimData } from "./codearts/welfare.js"
+import { ERROR_CODES, fail, ok, type ErrorCode, type Result, type ResultError } from "./result.js"
 
-/**
- * 服务端产出的额度状态。`unavailable` 不是抛错而是正常结果：未登录/网络抖动时
- * 前端仍要能稳定渲染一个占位，而不是让 RPC 调用直接 reject。
- */
-export type QuotaState = {
-  readonly status: "ok" | "unavailable"
-  readonly message: string
-  readonly unlimited: boolean
-  readonly isCreditPackage: boolean
-  readonly total: number
-  readonly used: number
-  readonly remaining: number
-  readonly usedPercent: number
-  readonly packageStatus: string
-  readonly packageName: string
-  readonly specCode: string
-  readonly resetDate: string
+export { ERROR_CODES, fail, ok }
+export type { ErrorCode, Result, ResultError }
+
+/** 积分查询与事件推送的统一返回契约；未登录或上游抖动通过 `success: false` 表达而非让 RPC reject。 */
+export type QuotaResult = Result<QuotaSummary>
+
+/** 福利列表查询与事件推送的业务负载；包装为对象便于后续扩展字段。 */
+export type WelfareListData = {
+  readonly campaigns: readonly WelfareCampaign[]
 }
 
-export function quotaOk(summary: QuotaSummary): QuotaState {
-  return { status: "ok", message: "", ...summary }
-}
+export type WelfareResult = Result<WelfareListData>
 
-export function quotaUnavailable(message: string): QuotaState {
-  return {
-    status: "unavailable",
-    message,
-    unlimited: false,
-    isCreditPackage: false,
-    total: 0,
-    used: 0,
-    remaining: 0,
-    usedPercent: 0,
-    packageStatus: "",
-    packageName: "",
-    specCode: "",
-    resetDate: "",
-  }
-}
+export type WelfareClaimResult = Result<WelfareClaimData>
 
-const QuotaStateSchema = {
+const EMPTY_INPUT = { type: "object", properties: {}, additionalProperties: false } as const
+
+const ResultErrorSchema = {
   type: "object",
   properties: {
-    status: { type: "string", enum: ["ok", "unavailable"] },
+    code: { type: "string", enum: [...ERROR_CODES] },
     message: { type: "string" },
+  },
+  required: ["code", "message"],
+  additionalProperties: false,
+} as const
+
+/**
+ * 统一判别联合 JSON Schema：顶层显式声明 `type: "object"` 以满足 RPC 事件契约要求，
+ * 内层用 `oneOf` 严格约束成功（`error: null`）与失败（`data: null` + 结构化 `error`）两分支。
+ */
+function resultSchema<const DataSchema extends Record<string, unknown>>(dataSchema: DataSchema) {
+  return {
+    type: "object",
+    oneOf: [
+      {
+        type: "object",
+        properties: {
+          success: { type: "boolean", const: true },
+          data: dataSchema,
+          error: { type: "null" },
+        },
+        required: ["success", "data", "error"],
+        additionalProperties: false,
+      },
+      {
+        type: "object",
+        properties: {
+          success: { type: "boolean", const: false },
+          data: { type: "null" },
+          error: ResultErrorSchema,
+        },
+        required: ["success", "data", "error"],
+        additionalProperties: false,
+      },
+    ],
+  } as const
+}
+
+const QuotaSummarySchema = {
+  type: "object",
+  properties: {
     unlimited: { type: "boolean" },
     isCreditPackage: { type: "boolean" },
     total: { type: "number" },
@@ -59,8 +77,6 @@ const QuotaStateSchema = {
     resetDate: { type: "string" },
   },
   required: [
-    "status",
-    "message",
     "unlimited",
     "isCreditPackage",
     "total",
@@ -75,42 +91,22 @@ const QuotaStateSchema = {
   additionalProperties: false,
 } as const
 
+const QuotaResultSchema = resultSchema(QuotaSummarySchema)
+
 export const Quota = Rpc.define({
   id: "codearts.quota",
   methods: {
     get: {
-      input: { type: "object", properties: {}, additionalProperties: false },
-      output: QuotaStateSchema,
+      input: EMPTY_INPUT,
+      output: QuotaResultSchema,
     },
   },
   // 服务端每次抓到新额度就广播 `updated`；多个 TUI 窗口据此即时同步，
   // 否则只能各自轮询、彼此不同步。
   events: {
-    updated: { schema: QuotaStateSchema },
+    updated: { schema: QuotaResultSchema },
   },
 })
-
-/** 与 QuotaState 同理：拉取失败是正常返回状态，前端渲染占位而不是让 RPC reject。 */
-export type WelfareState = {
-  readonly status: "ok" | "unavailable"
-  readonly message: string
-  /** 按钮文案已在服务端按活动/档位各自的状态算好，TUI 不再按状态码拼文案。 */
-  readonly campaigns: readonly WelfareCampaign[]
-}
-
-export type WelfareClaimState = {
-  readonly status: "ok" | "error"
-  readonly message: string
-  readonly amount: number
-}
-
-export function welfareOk(campaigns: readonly WelfareCampaign[]): WelfareState {
-  return { status: "ok", message: "", campaigns }
-}
-
-export function welfareUnavailable(message: string): WelfareState {
-  return { status: "unavailable", message, campaigns: [] }
-}
 
 const WelfareClaimActionSchema = {
   type: "object",
@@ -149,34 +145,34 @@ const WelfareCampaignSchema = {
   additionalProperties: false,
 } as const
 
-const WelfareStateSchema = {
+const WelfareListDataSchema = {
   type: "object",
   properties: {
-    status: { type: "string", enum: ["ok", "unavailable"] },
-    message: { type: "string" },
     campaigns: { type: "array", items: WelfareCampaignSchema },
   },
-  required: ["status", "message", "campaigns"],
+  required: ["campaigns"],
   additionalProperties: false,
 } as const
 
-const WelfareClaimStateSchema = {
+const WelfareClaimDataSchema = {
   type: "object",
   properties: {
-    status: { type: "string", enum: ["ok", "error"] },
-    message: { type: "string" },
+    status: { type: "string" },
     amount: { type: "number" },
   },
-  required: ["status", "message", "amount"],
+  required: ["status", "amount"],
   additionalProperties: false,
 } as const
+
+const WelfareResultSchema = resultSchema(WelfareListDataSchema)
+const WelfareClaimResultSchema = resultSchema(WelfareClaimDataSchema)
 
 export const Welfare = Rpc.define({
   id: "codearts.welfare",
   methods: {
     list: {
-      input: { type: "object", properties: {}, additionalProperties: false },
-      output: WelfareStateSchema,
+      input: EMPTY_INPUT,
+      output: WelfareResultSchema,
     },
     claim: {
       input: {
@@ -189,11 +185,11 @@ export const Welfare = Rpc.define({
         required: ["campaignId"],
         additionalProperties: false,
       },
-      output: WelfareClaimStateSchema,
+      output: WelfareClaimResultSchema,
     },
   },
   // 领取会改变账号级状态：广播后其他 TUI 窗口的列表立即同步。
   events: {
-    updated: { schema: WelfareStateSchema },
+    updated: { schema: WelfareResultSchema },
   },
 })

@@ -1,4 +1,5 @@
 import { API_BASE_URL } from "../constants.js"
+import { CodedError } from "../result.js"
 import { requestJSON } from "./http.js"
 import type { SigningCredential } from "./signer.js"
 
@@ -54,9 +55,9 @@ export async function fetchQuota(credential: SigningCredential): Promise<QuotaSu
 /** 响应无 {code,data} 信封；金额字段用指针区分「缺失」与「为 0」，缺失时按 total-used 回退。 */
 export function parseQuota(payload: unknown): QuotaSummary {
   const root = asRecord(payload)
-  if (!root) throw new Error("CodeArts 积分响应格式不正确")
+  if (!root) throw new CodedError("invalid_response", "CodeArts 积分响应格式不正确")
   const metrics = root.metrics
-  if (!Array.isArray(metrics)) throw new Error("CodeArts 积分响应缺少 metrics")
+  if (!Array.isArray(metrics)) throw new CodedError("invalid_response", "CodeArts 积分响应缺少 metrics")
 
   const pkg = asRecord(root.package) ?? {}
   let isCreditPackage = pkg.is_credit_package === true

@@ -23,8 +23,8 @@
 ## 3. 入口与目录职责
 
 - `src/index.ts`：服务端插件入口。`setup` 注册 integration/provider/RPC、恢复目录快照、启动后台刷新和会话心跳钩子；返回的 cleanup 负责释放全部资源。
-- `src/tui.tsx`：TUI 插件，渲染积分侧栏和 `/quota` 命令。
-- `src/rpc.ts`：服务端与 TUI 共享的 RPC 契约及 schema。
+- `src/tui.tsx`：TUI 插件，渲染积分侧栏、`/quota` 与 `/welfare` 命令。
+- `src/result.ts`、`src/rpc.ts`：统一 `{ success, data, error }` 结果原语、受控错误码，以及服务端与 TUI 共享的 RPC 契约和 schema。
 - `src/provider.ts`、`src/models.ts`、`src/constants.ts`：provider/model 声明，以及与官方客户端对齐的固定常量。
 - `src/oauth/`：PKCE + DPoP 浏览器登录、回环回调、STS 令牌交换与刷新。
 - `src/credentials.ts`：在 opencode 的单个 `access` 字符串与 STS 三元组之间编解码。
@@ -72,8 +72,8 @@
 ### 4.6 TUI 与 RPC
 
 - TUI 的 RPC 调用必须传当前 `location`，否则路由不到本插件注册。
-- 额度 `unavailable` 是正常返回状态，不是异常；失败结果不缓存，服务端额度缓存 60 秒。
-- 福利列表同样用 `unavailable` 表达失败，但不做缓存与轮询（官方也是打开面板才拉）；领取走后端 `claim -> confirm` 两步，成功后广播 `updated`，TUI 侧栏的可领数量据此刷新。
+- 额度、福利列表与领取结果统一采用 `{ success: true, data, error: null } | { success: false, data: null, error: { code, message } }` 判别联合契约，失败作为正常返回值表达而非让业务异常直接 reject；失败结果不缓存、不广播，服务端额度缓存 60 秒。
+- 福利列表不做缓存与轮询（官方也是打开面板才拉）；领取走后端 `claim -> confirm` 两步，确认失败时返回 `confirm_failed` 错误码而非伪装成功，成功后广播 `updated`，TUI 侧栏的可领数量据此刷新。
 
 ### 4.7 代码与测试
 

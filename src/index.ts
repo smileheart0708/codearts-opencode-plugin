@@ -11,8 +11,9 @@ import { toModelInfo } from "./models.js"
 import { closeCallbackServers } from "./oauth/callback-server.js"
 import { createOAuthMethod } from "./oauth/method.js"
 import { providerInfo } from "./provider.js"
-import { Quota, quotaOk, quotaUnavailable, Welfare, welfareOk, welfareUnavailable } from "./rpc.js"
-import type { QuotaState, WelfareClaimState, WelfareState } from "./rpc.js"
+import { toResultError } from "./result.js"
+import { Quota, Welfare, fail, ok } from "./rpc.js"
+import type { QuotaResult, WelfareClaimResult, WelfareResult } from "./rpc.js"
 
 const SNAPSHOT_PREFIX = "codearts/catalog/"
 const REFRESH_EVENTS = ["integration.updated", "credential.updated", "credential.switched"] as const
@@ -80,28 +81,29 @@ export default Plugin.define({
     // 额度是账号级数据：多个 TUI 会并发读。用 60s 缓存 + 单飞合并并发请求，
     // 并在每次真正抓到新额度时通过 RPC 事件广播，其他窗口据此即时同步。
     const QUOTA_TTL_MS = 60_000
-    let quotaCache: { state: QuotaState; at: number } | undefined
-    let quotaInFlight: Promise<QuotaState> | undefined
+    let quotaCache: { state: QuotaResult; at: number } | undefined
+    let quotaInFlight: Promise<QuotaResult> | undefined
     // 注册完成后才可广播；抓取成功时若已注册就推送，避开注册完成前的窗口期。
-    let publishQuota: ((state: QuotaState) => Promise<void>) | undefined
-    const loadQuota = async (): Promise<QuotaState> => {
+    let publishQuota: ((state: QuotaResult) => Promise<void>) | undefined
+    const loadQuota = async (): Promise<QuotaResult> => {
       try {
         const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
-        if (!connection) return quotaUnavailable("未登录 CodeArts")
+        if (!connection) return fail("unauthenticated", "未登录 CodeArts")
         const credential = await ctx.integration.connection.resolve(connection).catch(() => undefined)
-        if (credential?.type !== "oauth") return quotaUnavailable("CodeArts 凭证不可用")
-        return quotaOk(await fetchQuota(decodeAccess(credential.access)))
+        if (credential?.type !== "oauth") return fail("unauthenticated", "CodeArts 凭证不可用")
+        return ok(await fetchQuota(decodeAccess(credential.access)))
       } catch (error) {
         console.error("[codearts] quota fetch failed:", error)
-        return quotaUnavailable(error instanceof Error ? error.message : "查询积分失败")
+        const err = toResultError(error, "查询积分失败")
+        return fail(err.code, err.message)
       }
     }
     // 同一时刻只跑一次上游抓取；成功后刷新缓存并广播给所有 TUI。
     // 失败不缓存、不广播：避免某个窗口一次网络抖动就把其他窗口已拿到的正常额度改成「获取失败」。
-    const refreshQuota = async (): Promise<QuotaState> => {
+    const refreshQuota = async (): Promise<QuotaResult> => {
       quotaInFlight ??= (async () => {
         const state = await loadQuota()
-        if (state.status === "ok") {
+        if (state.success) {
           quotaCache = { state, at: Date.now() }
           if (publishQuota) {
             await publishQuota(state).catch((error: unknown) =>
@@ -132,42 +134,43 @@ export default Plugin.define({
       if (credential?.type !== "oauth") return undefined
       return decodeAccess(credential.access)
     }
-    const loadWelfare = async (): Promise<WelfareState> => {
+    const loadWelfare = async (): Promise<WelfareResult> => {
       try {
         const credential = await welfareCredential()
-        if (!credential) return welfareUnavailable("未登录 CodeArts")
-        return welfareOk(await fetchWelfare(credential))
+        if (!credential) return fail("unauthenticated", "未登录 CodeArts")
+        return ok({ campaigns: await fetchWelfare(credential) })
       } catch (error) {
         console.error("[codearts] welfare fetch failed:", error)
-        return welfareUnavailable(error instanceof Error ? error.message : "查询福利失败")
+        const err = toResultError(error, "查询福利失败")
+        return fail(err.code, err.message)
       }
     }
-    let publishWelfare: ((state: WelfareState) => Promise<void>) | undefined
+    let publishWelfare: ((state: WelfareResult) => Promise<void>) | undefined
     const welfareRegistration = await ctx.rpc.register(Welfare, {
       list: loadWelfare,
       // 领取会改变账号级状态，成功后立刻拉一次最新列表并广播，其他窗口无需各自重试。
       // RPC 层已按 schema 校验入参，这里只需按契约收窄类型。
-      claim: async (raw): Promise<WelfareClaimState> => {
+      claim: async (raw): Promise<WelfareClaimResult> => {
         const input = raw as { campaignId: number; benefitId?: string }
-        const failed = (message: string): WelfareClaimState => ({ status: "error", message, amount: 0 })
         try {
           const credential = await welfareCredential()
-          if (!credential) return failed("未登录 CodeArts")
+          if (!credential) return fail("unauthenticated", "未登录 CodeArts")
           const result = await claimWelfare(credential, input)
-          // shortcut: confirm 失败时 claim 已生效但 ok=false，这里不广播，其他窗口的可领数量
+          // shortcut: confirm 失败时 claim 已生效但 success=false，这里不广播，其他窗口的可领数量
           // 会保留到下次打开面板；出现跨窗口不一致的反馈时再把 claim/confirm 状态拆开。
-          if (result.ok && publishWelfare) {
+          if (result.success && publishWelfare) {
             const state = await loadWelfare()
-            if (state.status === "ok") {
+            if (state.success) {
               await publishWelfare(state).catch((error: unknown) =>
                 console.error("[codearts] welfare broadcast failed:", error),
               )
             }
           }
-          return { status: result.ok ? "ok" : "error", message: result.message, amount: result.amount }
+          return result
         } catch (error) {
           console.error("[codearts] welfare claim failed:", error)
-          return failed(error instanceof Error ? error.message : "领取福利失败")
+          const err = toResultError(error, "领取福利失败")
+          return fail(err.code, err.message)
         }
       },
     })
