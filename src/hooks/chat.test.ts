@@ -21,7 +21,7 @@ test("replaces the injected bearer with CodeArts signing headers", async () => {
 
   await signRequest(request)
 
-  assert.equal(request.headers.get("x-auth-token"), "TOKEN")
+  assert.equal(request.headers.get("x-auth-token"), "")
   assert.equal(request.headers.get("x-security-token"), "TOKEN")
   assert.equal(request.headers.get("app-id"), "CodeAgent3.0")
   assert.equal(request.headers.get("is_confidential"), "false")

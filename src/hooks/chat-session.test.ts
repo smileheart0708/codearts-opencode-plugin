@@ -17,7 +17,7 @@ function request() {
   })
 }
 
-test("sets the root header before signing and ensures the lease for primary requests", async () => {
+test("sets the immediate session header before signing and ensures the lease for primary requests", async () => {
   const ensured: Array<{ root: string; credential: SigningCredential }> = []
   let signedWith: string | null = null
   const hook = createChatRequestHook({
@@ -37,7 +37,7 @@ test("sets the root header before signing and ensures the lease for primary requ
     ["ses_root"],
   )
   assert.equal(ensured[0]?.credential.accessKeyID, "AKID")
-  assert.equal(signedWith, "ses_root")
+  assert.equal(signedWith, "ses_child")
 })
 
 test("sets the root header for auxiliary requests without a lease", async () => {
@@ -93,4 +93,35 @@ test("leaves non-CodeArts credentials untouched", async () => {
 
   assert.equal(resolved, 0)
   assert.equal(value.headers.get("user-session-id"), null)
+})
+
+test("applies the official inferhub context before signing", async () => {
+  let signed: Request | undefined
+  const hook = createChatRequestHook<string>({
+    resolveRoot: async () => "ses_root",
+    resolveParent: async () => "ses_parent",
+    promptContext: () => ({ messageID: "msg_123", label: "hello" }),
+    ensureLease: async () => undefined,
+    sign: async (value) => {
+      signed = value
+    },
+  })
+
+  await hook({
+    sessionID: "ses_child",
+    kind: "primary",
+    model: { id: "deepseek-v4" },
+    request: request(),
+  })
+
+  assert.ok(signed)
+  assert.equal(signed.headers.get("x-ot-session-id"), "ses_child")
+  assert.equal(signed.headers.get("x-ot-parent-session-id"), "ses_parent")
+  assert.equal(signed.headers.get("user-session-id"), "ses_parent")
+  assert.equal(signed.headers.get("user-msg-id"), "msg_123")
+  assert.equal(signed.headers.get("x-user-prompt-label"), "hello")
+  assert.equal(signed.headers.get("x-ot-client-type"), "IDE")
+  assert.equal(signed.headers.get("model-id"), "deepseek-v4")
+  const body = JSON.parse(await signed.text()) as Record<string, unknown>
+  assert.equal(body.user_prompt, "hello")
 })

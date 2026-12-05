@@ -42,7 +42,7 @@ test("sends a signed busy heartbeat with the root session id", async () => {
   assert.equal(request?.body, "{}")
   assert.equal(request?.headers["user-session-id"], "ses_root")
   assert.equal(request?.headers["content-type"], "application/json")
-  assert.equal(request?.headers["x-auth-token"], "TOKEN")
+  assert.equal(request?.headers["x-auth-token"], "")
   assert.equal(request?.headers["x-security-token"], "TOKEN")
   assert.equal(request?.headers["app-id"], "CodeAgent3.0")
   assert.match(request?.headers.authorization ?? "", /^SDK-HMAC-SHA256 Access=AKID, SignedHeaders=.*user-session-id/)

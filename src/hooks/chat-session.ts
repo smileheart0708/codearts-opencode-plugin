@@ -2,10 +2,12 @@ import { createHash } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { sendChatSessionHeartbeat } from "../codearts/chat-session.js"
+import { applyInferhubContext } from "../codearts/inferhub.js"
 import type { SigningCredential } from "../codearts/signer.js"
 import { INTEGRATION_ID, PROVIDER_ID } from "../constants.js"
 import { decodeAccess } from "../credentials.js"
 import { createLeaseManager, parsePersistedLeases, toPersistedLeases, type PersistedLease } from "../session/lease.js"
+import { createPromptContexts, promptLabel, type PromptContext } from "../session/prompt.js"
 import { createRootResolver } from "../session/root.js"
 import { credentialFromRequest, signRequest } from "./chat.js"
 
@@ -28,19 +30,22 @@ const EVENT_TYPES = [
 export type ChatRequestHookEvent<ID extends string> = {
   readonly sessionID: ID
   readonly kind: string
-  readonly request: Request
+  readonly model?: { readonly id: string }
+  request: Request
 }
 
 export type ChatRequestHookOptions<ID extends string> = {
   readonly resolveRoot: (sessionID: ID) => Promise<ID>
+  readonly resolveParent?: (sessionID: ID) => Promise<string>
+  readonly promptContext?: (sessionID: ID, root: ID) => PromptContext | undefined
   readonly ensureLease: (root: ID, credential: SigningCredential) => Promise<void>
   readonly sign: (request: Request) => Promise<void>
   readonly firstBusyTimeoutMs?: number
 }
 
 /**
- * 把根会话头写进请求，并在首个 primary 请求前拿到槽位。
- * 心跳等待有上限：服务端心跳慢时不能把模型请求一起卡死。
+ * 编排会话租约、官方 inferhub 上下文与签名。
+ * 顺序固定：先写业务头/body，再签名；心跳等待有上限，不能把模型请求一起卡死。
  */
 export function createChatRequestHook<ID extends string>(options: ChatRequestHookOptions<ID>) {
   return async (event: ChatRequestHookEvent<ID>): Promise<void> => {
@@ -48,7 +53,8 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
     if (!credential) return
 
     const root = await options.resolveRoot(event.sessionID)
-    event.request.headers.set("user-session-id", root)
+    const parent = (await options.resolveParent?.(event.sessionID).catch(() => undefined)) ?? ""
+    event.request.headers.set("user-session-id", parent || event.sessionID)
 
     if (event.kind === "primary") {
       const ensure = options.ensureLease(root, credential).catch(() => undefined)
@@ -58,7 +64,18 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
       ])
     }
 
-    // 业务头必须先于签名写入，否则 SignedHeaders 与实际发送不一致。
+    const prompt = options.promptContext?.(event.sessionID, root)
+    // applyInferhubContext 可能替换 Request 以写入 body.user_prompt，必须把结果交回给签名步骤。
+    event.request = await applyInferhubContext(event.request, {
+      sessionID: event.sessionID,
+      parentSessionID: parent,
+      messageID: prompt?.messageID ?? "",
+      promptLabel: prompt?.label ?? "",
+      modelID: event.model?.id ?? "",
+      primary: event.kind === "primary",
+      kind: event.kind,
+    })
+
     await options.sign(event.request)
   }
 }
@@ -67,6 +84,15 @@ export async function registerChatSession(ctx: Context) {
   type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
 
   const roots = createRootResolver<SessionID>((sessionID) => ctx.session.get({ sessionID }))
+  const prompts = createPromptContexts()
+  const promptHook = await ctx.session.hook("prompt", async (event) => {
+    // prompt hook 无法按 provider 注册；只为 CodeArts 保存上下文，避免记录其他 provider 的提示文本。
+    // 只查 active，不 resolve：resolve 可能触发 token 刷新，不能放在每次输入的路径上。
+    const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
+    if (!connection) return
+    const root = await roots.resolve(event.sessionID)
+    prompts.remember(event.sessionID, root, event.messageID, promptLabel(event.prompt))
+  })
   const locationID =
     ctx.location.workspaceID === undefined
       ? ctx.location.directory
@@ -100,6 +126,9 @@ export async function registerChatSession(ctx: Context) {
     "http.request",
     createChatRequestHook({
       resolveRoot: roots.resolve,
+      resolveParent: async (sessionID) =>
+        (await ctx.session.get({ sessionID }).catch(() => undefined))?.parentID ?? "",
+      promptContext: (sessionID, root) => prompts.get(sessionID, root),
       ensureLease: (root, credential) => leases.ensure(root, credential),
       sign: signRequest,
     }),
@@ -158,6 +187,7 @@ export async function registerChatSession(ctx: Context) {
       if (disposed) return
       disposed = true
       await hook.dispose()
+      await promptHook.dispose()
       controller.abort()
       await leases.releaseAll()
     },

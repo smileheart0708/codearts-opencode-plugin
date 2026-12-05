@@ -25,7 +25,9 @@ export async function signRequest(request: Request): Promise<void> {
   const body = new Uint8Array(await request.clone().arrayBuffer())
   const headers = toRecord(request.headers)
   delete headers.authorization
-  Object.assign(headers, codeArtsHeaders(credential))
+  // inferhub 上下文已经生成了 x-snap-traceid；签名阶段必须沿用同一个值。
+  const traceID = headers["x-snap-traceid"]
+  Object.assign(headers, codeArtsHeaders(credential, traceID))
 
   // 签名之后不能再增删头（SignedHeaders 已固定）。
   const signed = signedHeaders({
