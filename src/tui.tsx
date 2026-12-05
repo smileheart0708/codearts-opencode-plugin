@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal, Show } from "solid-js"
-import { Quota, quotaUnavailable } from "./rpc.js"
-import type { QuotaState } from "./rpc.js"
+import { Quota, quotaUnavailable, Welfare } from "./rpc.js"
+import type { QuotaState, WelfareClaimState, WelfareState } from "./rpc.js"
 
 // 官方客户端每 10 分钟轮询积分；这里用 5 分钟并对齐「会话执行完成」事件，足够新鲜又不打爆上游。
 const REFRESH_MS = 5 * 60_000
@@ -46,6 +46,114 @@ function reason(error: unknown): string {
   return "查询积分失败"
 }
 
+/** 对话框里的一行 = 一个可领取目标（活动本身，或活动下某一档权益）。 */
+type WelfarePick = {
+  readonly campaignId: number
+  readonly benefitId?: string
+  readonly title: string
+  readonly description: string
+  readonly jumpUrl: string
+  /** 服务端按该活动/档位自身状态算好的按钮文案，标题与状态行直接复用。 */
+  readonly actionText: string
+  readonly claimable: boolean
+}
+
+/**
+ * 官方面板是「活动 + 每档权益一行」的平铺列表，已领取/已到账的也保留，
+ * 只是按钮变成不可点；这里同样全量展示，不做过滤。
+ */
+function welfarePicks(state: WelfareState): readonly WelfarePick[] {
+  const picks: WelfarePick[] = []
+  for (const campaign of state.campaigns) {
+    if (campaign.claimActions.length > 0) {
+      for (const action of campaign.claimActions) {
+        picks.push({
+          campaignId: campaign.campaignId,
+          benefitId: action.benefitId,
+          title: action.benefitText === "" ? campaign.title : action.benefitText,
+          description: campaign.title,
+          jumpUrl: campaign.jumpUrl,
+          actionText: action.actionText,
+          claimable: action.status === "ELIGIBLE",
+        })
+      }
+      continue
+    }
+    picks.push({
+      campaignId: campaign.campaignId,
+      title: campaign.title,
+      description:
+        campaign.description === "" && campaign.pendingTotalAmount > 0
+          ? `待发放 ${campaign.pendingTotalAmount} 积分`
+          : campaign.description,
+      jumpUrl: campaign.jumpUrl,
+      actionText: campaign.actionText,
+      claimable: campaign.claimable,
+    })
+  }
+  return picks
+}
+
+/** `/welfare` 需要的两个服务端动作；由 setup 注入，便于复用同一份 location。 */
+type WelfareSession = {
+  readonly load: () => Promise<WelfareState | undefined>
+  readonly claim: (input: { campaignId: number; benefitId?: string }) => Promise<WelfareClaimState>
+}
+
+/** `/welfare`：每次打开都拉最新列表；选中可领取项即按官方 claim→confirm 流程领取。 */
+async function showWelfare(context: Plugin.Context, session: WelfareSession): Promise<void> {
+  const state = await session.load()
+  if (!state) return
+  if (state.status !== "ok") {
+    context.ui.toast.show({ title: "CodeArts 福利", message: state.message || "获取福利失败", variant: "warning" })
+    return
+  }
+  const picks = welfarePicks(state)
+  if (picks.length === 0) {
+    await context.ui.dialog.alert({ title: "CodeArts 限时福利", message: "当前账号没有可展示的福利活动。" })
+    return
+  }
+  const picked = await context.ui.dialog.select<WelfarePick>({
+    title: "CodeArts 限时福利",
+    placeholder: "选择一项福利",
+    options: picks.map((pick) => ({
+      title: `${pick.title} · ${pick.actionText}`,
+      value: pick,
+      ...(pick.description === "" ? {} : { description: pick.description }),
+      footer: pick.claimable ? `${pick.actionText} · 可领取` : pick.actionText,
+    })),
+  })
+  if (!picked) return
+  // 已到账/未参与的项没有可领取的东西，只展示详情与官方跳转地址。
+  if (!picked.claimable) {
+    await context.ui.dialog.alert({
+      title: picked.title,
+      message: [picked.actionText, picked.description, picked.jumpUrl].filter((line) => line !== "").join("\n"),
+    })
+    return
+  }
+  let result: WelfareClaimState
+  try {
+    result = await session.claim(
+      picked.benefitId === undefined
+        ? { campaignId: picked.campaignId }
+        : { campaignId: picked.campaignId, benefitId: picked.benefitId },
+    )
+  } catch (error) {
+    context.ui.toast.show({ title: "领取失败", message: reason(error), variant: "error" })
+    return
+  }
+  if (result.status === "ok") {
+    context.ui.toast.show({
+      title: "领取成功",
+      message: result.amount > 0 ? `${picked.title}：+${result.amount} 积分` : picked.title,
+      variant: "success",
+    })
+    return
+  }
+  context.ui.toast.show({ title: "领取失败", message: result.message || "领取失败", variant: "error" })
+}
+
 export default Plugin.define({
   id: "codearts.quota.tui",
   setup(context) {
@@ -71,6 +179,36 @@ export default Plugin.define({
       )
     }
     load()
+    // 福利不轮询也不在启动时拉取（官方也是打开面板才请求）；这里只缓存「用户已经看过」的结果，
+    // 供侧栏显示可领数量，未看过时侧栏不占位。
+    const [welfare, setWelfare] = createSignal<WelfareState>()
+    const welfareRpc = context.client.rpc(Welfare)
+    // 同额度：广播可能比未完成的 list 回复更新。福利不轮询，旧回复一旦覆盖新广播，
+    // 侧栏的可领数量会一直错到下次打开 `/welfare`，所以同样用单调序号只落盘最新结果。
+    let welfareTurn = 0
+    const refreshWelfare = async (): Promise<WelfareState | undefined> => {
+      const current = ++welfareTurn
+      const location = context.location ?? context.data.location.default()
+      try {
+        const value = (await welfareRpc.list({}, { location })) as WelfareState
+        if (current === welfareTurn) setWelfare(value)
+        return value
+      } catch (error) {
+        context.ui.toast.show({ title: "CodeArts 福利", message: reason(error), variant: "error" })
+        return undefined
+      }
+    }
+    const claimableCount = () => {
+      const current = welfare()
+      return current && current.status === "ok" ? welfarePicks(current).filter((pick) => pick.claimable).length : 0
+    }
+    const claimWelfareTarget = async (input: {
+      campaignId: number
+      benefitId?: string
+    }): Promise<WelfareClaimState> => {
+      const location = context.location ?? context.data.location.default()
+      return (await welfareRpc.claim(input, { location })) as WelfareClaimState
+    }
     const timer = setInterval(load, REFRESH_MS)
     const stops = [
       context.data.on("session.execution.succeeded", load),
@@ -79,6 +217,11 @@ export default Plugin.define({
       rpc.events.on("updated", (event) => {
         turn++
         setState(event.data as QuotaState)
+      }),
+      // 任一窗口领取成功后服务端会广播最新活动列表，侧栏的可领数量随之更新。
+      welfareRpc.events.on("updated", (event) => {
+        welfareTurn++
+        setWelfare(event.data as WelfareState)
       }),
     ]
 
@@ -126,6 +269,11 @@ export default Plugin.define({
                 )
               }}
             </Show>
+            <Show when={claimableCount()}>
+              {(count) => (
+                <text fg={context.theme.text.feedback.success.base}>{`福利 ${count()} 项可领取 · /welfare`}</text>
+              )}
+            </Show>
           </box>
         )
       },
@@ -140,6 +288,13 @@ export default Plugin.define({
           group: "CodeArts",
           slash: { name: "quota" },
           run: () => context.ui.dialog.alert({ title: "CodeArts 积分", message: detail(state()) }),
+        },
+        {
+          id: "codearts.welfare.show",
+          title: "查看 CodeArts 限时福利",
+          group: "CodeArts",
+          slash: { name: "welfare" },
+          run: () => showWelfare(context, { load: refreshWelfare, claim: claimWelfareTarget }),
         },
       ],
     }))

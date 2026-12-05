@@ -28,7 +28,7 @@
 - `src/provider.ts`、`src/models.ts`、`src/constants.ts`：provider/model 声明，以及与官方客户端对齐的固定常量。
 - `src/oauth/`：PKCE + DPoP 浏览器登录、回环回调、STS 令牌交换与刷新。
 - `src/credentials.ts`：在 opencode 的单个 `access` 字符串与 STS 三元组之间编解码。
-- `src/codearts/`：签名 HTTP、模型目录、思考档位、积分、会话心跳。
+- `src/codearts/`：签名 HTTP、模型目录、思考档位、积分、限时福利（ops）、会话心跳。
 - `src/hooks/`：请求前钩子（根会话头、租约、签名）；`src/session/`：会话根解析与租约状态机。
 - 测试与实现同目录，命名 `*.test.ts`。
 
@@ -73,6 +73,7 @@
 
 - TUI 的 RPC 调用必须传当前 `location`，否则路由不到本插件注册。
 - 额度 `unavailable` 是正常返回状态，不是异常；失败结果不缓存，服务端额度缓存 60 秒。
+- 福利列表同样用 `unavailable` 表达失败，但不做缓存与轮询（官方也是打开面板才拉）；领取走后端 `claim -> confirm` 两步，成功后广播 `updated`，TUI 侧栏的可领数量据此刷新。
 
 ### 4.7 代码与测试
 

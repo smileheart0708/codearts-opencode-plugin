@@ -7,6 +7,13 @@ export type JsonRequest = {
   readonly method: "GET" | "POST"
   readonly url: URL
   readonly headers: Readonly<Record<string, string>>
+  /**
+   * 只发送、不参与签名的头（如 SDK 客户端补的 User-Agent / Accept）。
+   * 官方签名器只覆盖业务头，把这些头签进 SignedHeaders 会偏离真实流量。
+   * 调用方不得传入与 `headers` 同名的头（含大小写变体）：同名时未签名值会覆盖
+   * 签名值，实际上送与 canonical 不一致，请求会被判为签名错误。
+   */
+  readonly unsignedHeaders?: Readonly<Record<string, string>>
   /** GET 省略；POST 传 UTF-8 字节，签名与上送的必须是同一份。 */
   readonly body?: Uint8Array
   readonly credential: SigningCredential
@@ -24,7 +31,7 @@ export async function requestJSON(input: JsonRequest): Promise<unknown> {
   })
   const response = await fetch(input.url, {
     method: input.method,
-    headers: signed,
+    headers: { ...signed, ...input.unsignedHeaders },
     ...(input.body === undefined ? {} : { body: input.body as BodyInit }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })

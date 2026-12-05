@@ -19,5 +19,9 @@ export const PLUGIN_NAME = "snap_vscode"
 export const PLUGIN_VERSION = "26.11.400"
 export const SUPPORTED_CLIENT = "VSCODE_H"
 
+// 官方走华为云 SDK 的 HttpClient，客户端级默认头里固定这个 UA：`DevKit-VSCode:<扩展 id>|<displayName>:D1`。
+// 它由传输层补，不参与签名；缺了会被识别成非官方客户端流量。
+export const USER_AGENT = "DevKit-VSCode:huaweicloud.codearts-snap|CodeArts Agent:D1"
+
 // 与 @opencode/ai/providers/openai-compatible 的 chat 路径 /chat/completions 拼接。
 export const PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"

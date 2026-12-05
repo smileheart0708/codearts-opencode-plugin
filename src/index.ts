@@ -1,7 +1,9 @@
 import { Plugin } from "@opencode/plugin"
 import { fetchCatalog, type CatalogFetch, type CatalogModel } from "./codearts/catalog.js"
 import { fetchQuota } from "./codearts/quota.js"
+import type { SigningCredential } from "./codearts/signer.js"
 import type { ThinkingStrength } from "./codearts/thinking.js"
+import { claimWelfare, fetchWelfare } from "./codearts/welfare.js"
 import { DISPLAY_NAME, INTEGRATION_ID } from "./constants.js"
 import { decodeAccess } from "./credentials.js"
 import { registerChatSession } from "./hooks/chat-session.js"
@@ -9,8 +11,8 @@ import { toModelInfo } from "./models.js"
 import { closeCallbackServers } from "./oauth/callback-server.js"
 import { createOAuthMethod } from "./oauth/method.js"
 import { providerInfo } from "./provider.js"
-import { Quota, quotaOk, quotaUnavailable } from "./rpc.js"
-import type { QuotaState } from "./rpc.js"
+import { Quota, quotaOk, quotaUnavailable, Welfare, welfareOk, welfareUnavailable } from "./rpc.js"
+import type { QuotaState, WelfareClaimState, WelfareState } from "./rpc.js"
 
 const SNAPSHOT_PREFIX = "codearts/catalog/"
 const REFRESH_EVENTS = ["integration.updated", "credential.updated", "credential.switched"] as const
@@ -121,6 +123,56 @@ export default Plugin.define({
     })
     publishQuota = (state) => quotaRegistration.events.emit("updated", state)
 
+    // 福利是账号级、低频的数据：官方也只在打开活动面板时拉一次，因此不做轮询与缓存，
+    // 打开就拉最新，避免「昨天领过」的旧状态误导用户。
+    const welfareCredential = async (): Promise<SigningCredential | undefined> => {
+      const connection = await ctx.integration.connection.active(INTEGRATION_ID).catch(() => undefined)
+      if (!connection) return undefined
+      const credential = await ctx.integration.connection.resolve(connection).catch(() => undefined)
+      if (credential?.type !== "oauth") return undefined
+      return decodeAccess(credential.access)
+    }
+    const loadWelfare = async (): Promise<WelfareState> => {
+      try {
+        const credential = await welfareCredential()
+        if (!credential) return welfareUnavailable("未登录 CodeArts")
+        return welfareOk(await fetchWelfare(credential))
+      } catch (error) {
+        console.error("[codearts] welfare fetch failed:", error)
+        return welfareUnavailable(error instanceof Error ? error.message : "查询福利失败")
+      }
+    }
+    let publishWelfare: ((state: WelfareState) => Promise<void>) | undefined
+    const welfareRegistration = await ctx.rpc.register(Welfare, {
+      list: loadWelfare,
+      // 领取会改变账号级状态，成功后立刻拉一次最新列表并广播，其他窗口无需各自重试。
+      // RPC 层已按 schema 校验入参，这里只需按契约收窄类型。
+      claim: async (raw): Promise<WelfareClaimState> => {
+        const input = raw as { campaignId: number; benefitId?: string }
+        const failed = (message: string): WelfareClaimState => ({ status: "error", message, amount: 0 })
+        try {
+          const credential = await welfareCredential()
+          if (!credential) return failed("未登录 CodeArts")
+          const result = await claimWelfare(credential, input)
+          // shortcut: confirm 失败时 claim 已生效但 ok=false，这里不广播，其他窗口的可领数量
+          // 会保留到下次打开面板；出现跨窗口不一致的反馈时再把 claim/confirm 状态拆开。
+          if (result.ok && publishWelfare) {
+            const state = await loadWelfare()
+            if (state.status === "ok") {
+              await publishWelfare(state).catch((error: unknown) =>
+                console.error("[codearts] welfare broadcast failed:", error),
+              )
+            }
+          }
+          return { status: result.ok ? "ok" : "error", message: result.message, amount: result.amount }
+        } catch (error) {
+          console.error("[codearts] welfare claim failed:", error)
+          return failed(error instanceof Error ? error.message : "领取福利失败")
+        }
+      },
+    })
+    publishWelfare = (state) => welfareRegistration.events.emit("updated", state)
+
     const controller = new AbortController()
     let refreshing = false
     let queued = false
@@ -147,6 +199,7 @@ export default Plugin.define({
 
     return async () => {
       controller.abort()
+      await welfareRegistration.dispose()
       await quotaRegistration.dispose()
       await chatSession.dispose()
       await closeCallbackServers()
