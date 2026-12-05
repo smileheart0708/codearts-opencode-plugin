@@ -23,7 +23,8 @@
 ## 3. 入口与目录职责
 
 - `src/index.ts`：服务端插件入口。`setup` 注册 integration/provider/RPC、恢复目录快照、启动后台刷新和会话心跳钩子；返回的 cleanup 负责释放全部资源。
-- `src/tui.tsx`：TUI 插件，渲染积分侧栏、`/quota` 与 `/welfare` 命令。
+- `src/tui.tsx`：TUI 插件入口，渲染积分侧栏并注册唯一的 `/codearts` 命令；命令只负责打开面板，业务编排在 `src/tui/`。
+- `src/tui/`：面板层。`panel.ts` 负责「打开面板 → 分发选中项」，`sections.ts` 是分区注册表（只读快照、产出展示行），`welfare.ts` 是福利视图模型，`format.ts` 是纯展示格式化。
 - `src/result.ts`、`src/rpc.ts`：统一 `{ success, data, error }` 结果原语、受控错误码，以及服务端与 TUI 共享的 RPC 契约和 schema。
 - `src/provider.ts`、`src/models.ts`、`src/constants.ts`：provider/model 声明，以及与官方客户端对齐的固定常量。
 - `src/oauth/`：PKCE + DPoP 浏览器登录、回环回调、STS 令牌交换与刷新。
@@ -72,6 +73,7 @@
 ### 4.6 TUI 与 RPC
 
 - TUI 的 RPC 调用必须传当前 `location`，否则路由不到本插件注册。
+- TUI 只保留一个 slash 入口 `/codearts`，不带参数，选中即打开面板。新增能力扩展 `src/tui/sections.ts` 的分区注册表，不要再新增命令；选中项的行为集中在 `src/tui/panel.ts` 的 dispatch，不要散落到分区实现里。
 - 额度、福利列表与领取结果统一采用 `{ success: true, data, error: null } | { success: false, data: null, error: { code, message } }` 判别联合契约，失败作为正常返回值表达而非让业务异常直接 reject；失败结果不缓存、不广播，服务端额度缓存 60 秒。
 - 福利列表不做缓存与轮询（官方也是打开面板才拉）；领取走后端 `claim -> confirm` 两步，确认失败时返回 `confirm_failed` 错误码而非伪装成功，成功后广播 `updated`，TUI 侧栏的可领数量据此刷新。
 
