@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Context } from "@opencode/plugin/promise/plugin"
+import { boundChatBody, wasOverGatewayLimit } from "../codearts/body.js"
 import { sendChatSessionHeartbeat } from "../codearts/chat-session.js"
+import { rewriteGatewayOverflow } from "../codearts/gateway-guard.js"
 import { applyInferhubContext } from "../codearts/inferhub.js"
 import type { SigningCredential } from "../codearts/signer.js"
 import { INTEGRATION_ID, PROVIDER_ID } from "../constants.js"
@@ -95,6 +97,9 @@ export function createChatRequestHook<ID extends string>(options: ChatRequestHoo
       kind: event.kind,
     })
 
+    // 网关在请求体达到 10 MiB 时返回一条被 opencode 忽略的 SSE 错误事件，表现为 finish_reason
+    // 缺失；必须在签名前收缩，签名要覆盖最终字节。
+    event.request = await boundChatBody(event.request)
     await options.sign(event.request)
   }
 }
@@ -158,6 +163,15 @@ export async function registerChatSession(ctx: Context) {
     }),
     { providerID: PROVIDER_ID },
   )
+  // 只有裁剪后仍超过网关上限的请求才可能遇到伪装成 200 + SSE 的体量错误；普通请求直接透传，
+  // 避免解析每个流式响应，也避免把参数错误误判为上下文超限。
+  const responseHook = await ctx.session.hook(
+    "http.response",
+    async (event) => {
+      event.response = await rewriteGatewayOverflow(event.response, wasOverGatewayLimit(event.request))
+    },
+    { providerID: PROVIDER_ID },
+  )
 
   const controller = new AbortController()
   const inLocation = (location: { readonly directory: string } | undefined) =>
@@ -211,6 +225,7 @@ export async function registerChatSession(ctx: Context) {
       if (disposed) return
       disposed = true
       await hook.dispose()
+      await responseHook.dispose()
       await promptHook.dispose()
       controller.abort()
       await leases.releaseAll()
